@@ -1,0 +1,3 @@
+[submodule "external/gym-pybullet-drones"]
+	path = external/gym-pybullet-drones
+	url = https://github.com/learnsyslab/gym-pybullet-drones.git
