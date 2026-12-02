@@ -1,44 +1,8 @@
-"""Delayed, lossy inter-drone communication channel for neighbour estimates.
-
-Model
------
-Every `period = 1/rate` seconds each drone j broadcasts its current estimate
-
-    m_j(t_s) = (j, t_s, X_hat_j(t_s), P_j(t_s))
-
-to each neighbour i in the communication graph. Each (j -> i) copy is
-independently
-
-    dropped      with probability p_drop,
-    delivered at t_s + tau,   tau = delay + jitter * U[0, 1).
-
-With jitter > 0, messages on the same link can arrive out of order unless
-`fifo=True`, which forces arrivals on a link to be non-decreasing (as with a
-reliable, in-order transport).
-
-Matched realizations
---------------------
-For each message copy, two uniforms are always drawn in a fixed order
-(drop, jitter), whatever the settings. So, for the same seed and the same
-broadcast times:
-  * the set of dropped messages is identical across delay/jitter levels, and
-  * the jitter draws are identical across drop levels (on surviving messages).
-This keeps Monte Carlo comparisons "one variable at a time".
-
-Payloads are copied on send, so later in-place changes to a filter's state
-cannot leak into messages that are still in flight.
-
-Clock synchronization is assumed: t_s is the true send time.
-
-Usage
------
-    net = Network(num_drones=4, edges=CYCLE_EDGES, rate=10.0,
-                  delay=0.1, jitter=0.0, p_drop=0.0, seed=0)
-    for k in range(steps):
-        t = k * dt
-        net.broadcast_due(t, lambda j: (filters[j].X_hat, filters[j].P))
-        for msg in net.deliver(t):
-            filters[msg.receiver].on_neighbour_message(msg)
+"""
+Delayed, lossy broadcast channel for neighbour estimates (X_hat_j, P_j): each message copy is
+dropped with probability p_drop or delivered after delay + jitter * U[0, 1), optionally in FIFO order.
+Random draws happen in a fixed order per copy, so for one seed the dropped set and jitter are identical
+across settings (matched Monte Carlo realizations). Payloads are copied on send; clocks are assumed synchronized.
 """
 
 from dataclasses import dataclass, field
@@ -84,14 +48,10 @@ class ChannelStats:
 
 
 def message_bytes(float_bytes=4, header_bytes=16):
-    """Payload size: X_hat (R 9 + v 3 + p 3 = 15 floats) + upper triangle of P
-    (45 floats) + header (sender, seq, t_send). About 256 B with float32."""
     return (15 + 45) * float_bytes + header_bytes
 
 
 def radius_edges(positions, radius):
-    """Undirected edges between drones closer than `radius` (like
-    BaseAviary._getAdjacencyMatrix). Use for distance-limited communication."""
     positions = np.asarray(positions, float)
     n = len(positions)
     return [(i, j) for i in range(n) for j in range(i + 1, n)
@@ -99,26 +59,6 @@ def radius_edges(positions, radius):
 
 
 class Network:
-    """Broadcast network with fixed or time-varying topology, delay, jitter and drops.
-
-    Parameters
-    ----------
-    num_drones : int
-    edges : list of (i, j)
-        Undirected edges; each broadcast is copied to both directions.
-        Use `set_edges` to change the topology during a run.
-    rate : float
-        Broadcast rate per drone, Hz.
-    delay : float
-        Fixed delay tau_0, s.
-    jitter : float
-        Extra uniform delay in [0, jitter), s.
-    p_drop : float
-        Independent drop probability per message copy.
-    fifo : bool
-        If True, arrivals on each directed link are non-decreasing (no reordering).
-    seed : int or numpy.random.Generator
-    """
 
     def __init__(self, num_drones, edges=CYCLE_EDGES, rate=10.0, delay=0.0,
                  jitter=0.0, p_drop=0.0, fifo=False, seed=None):
@@ -136,7 +76,7 @@ class Network:
         self.set_edges(edges)
         self.reset()
 
-    # -- topology ---------------------------------------------------------------
+    # -- topology --
     def set_edges(self, edges):
         """Replace the undirected edge set (messages already in flight are kept)."""
         nbrs = {i: set() for i in range(self.num_drones)}
@@ -150,7 +90,7 @@ class Network:
     def neighbours(self, i):
         return list(self._nbrs[i])
 
-    # -- state ------------------------------------------------------------------
+    # -- state --
     def reset(self):
         self._queue = []                         # heap of (t_arrival, t_send, tie, msg)
         self._tie = itertools.count()
@@ -163,7 +103,7 @@ class Network:
     def in_flight(self):
         return len(self._queue)
 
-    # -- sending ----------------------------------------------------------------
+    # -- sending --
     def send(self, sender, t, X_hat, P):
         """Broadcast one estimate from `sender` at time t to all its neighbours."""
         X_hat = np.array(X_hat, float, copy=True)
@@ -185,12 +125,6 @@ class Network:
             heapq.heappush(self._queue, (t_arr, t, next(self._tie), msg))
 
     def broadcast_due(self, t, get_estimate):
-        """Send from every drone whose broadcast period has elapsed by time t.
-
-        get_estimate : callable j -> (X_hat_j, P_j), called only for drones that send.
-        Broadcast times follow a fixed grid t0, t0 + period, ... (no drift); if
-        `t` skips several periods, one message is sent (the current estimate).
-        """
         for j in range(self.num_drones):
             if self._next_tx[j] is None:
                 self._next_tx[j] = t
@@ -200,9 +134,8 @@ class Network:
                 X_hat, P = get_estimate(j)
                 self.send(j, t, X_hat, P)
 
-    # -- receiving --------------------------------------------------------------
+    # -- receiving --
     def deliver(self, t):
-        """Pop all messages with t_arrival <= t, in arrival order (ties: older t_send first)."""
         out = []
         while self._queue and self._queue[0][0] <= t + _EPS:
             *_, msg = heapq.heappop(self._queue)
