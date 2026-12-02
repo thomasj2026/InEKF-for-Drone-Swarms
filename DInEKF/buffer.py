@@ -1,36 +1,11 @@
-"""Per-drone history buffer for delayed fusion (strategies S3 replay and S4 transport).
+"""
+Per-drone history buffer for delayed fusion (S3 replay and S4 transport).
 
-Why it exists
--------------
-A neighbour's estimate (X_hat_j, P_j) stamped t_s arrives at t = t_s + tau, but
-drone i's filter is already at t. To use it correctly, the filter needs to
-know what IT looked like at t_s, and what happened between t_s and t:
-
-  * S3 buffer-and-replay: restore the state at t_s, apply the delayed update,
-    then re-run every stored IMU step and every stored update up to t.
-  * S4 invariant transport: compute the correction at t_s from the stored
-    state at t_s, then carry it to t with Phi(t - t_s), with no replay. For the
-    DEKF variant, use the product of the stored (estimate-dependent) F_k.
-  * Both need drone i's own relative measurement z_ij taken at t_s, because
-    that measurement is what pairs with the neighbour's estimate.
-
-What it stores (one Entry per IMU tick, for the last `horizon` seconds)
-------------------------------------------------------------------------
-    t          tick time
-    imu        IMU sample that propagated the state from the previous tick to t
-    F          optional transition matrix used for that step (DEKF S4)
-    X_prior,
-    P_prior    state right after propagation to t (before any update at t)
-    events     updates applied at t, in order (GPS, neighbour fusion, ...)
-    X_post,
-    P_post     state after all events at t
-
-plus a separate store of the drone's own relative measurements, keyed by
-neighbour and time.
-
-The buffer is passive: it records and replays, and the filter supplies the
-math through two callables (`propagate_fn`, `update_fn`). So the same buffer
-serves the DInEKF and the DEKF.
+Stores one entry per IMU tick over a fixed horizon (IMU sample, prior/posterior
+state, applied updates, optional transition F) plus the drone's own relative
+measurements, so a delayed neighbour estimate stamped t_s can be fused against
+the state and z_ij at t_s. The buffer is passive: the filter supplies the math
+through callables, so the same buffer serves both the DInEKF and the DEKF.
 """
 
 from collections import deque
@@ -59,20 +34,10 @@ class Entry:
     P_post: np.ndarray
     F: Optional[np.ndarray] = None
     events: List[Event] = field(default_factory=list)
+    applied: int = 0          # number of S4 corrections already applied (global count)
 
 
 class HistoryBuffer:
-    """Fixed-horizon history of a single drone's filter, one entry per IMU tick.
-
-    Parameters
-    ----------
-    dt : float
-        IMU / filter tick period (s).
-    horizon : float
-        How far back the buffer reaches (s). Delayed information older than
-        this cannot be replayed (S2/S3/S4 then treat it as too stale). Choose
-        it at least as large as the largest delay plus jitter in the sweep.
-    """
 
     def __init__(self, dt, horizon):
         self.dt = float(dt)
@@ -80,8 +45,11 @@ class HistoryBuffer:
         self._entries = deque(maxlen=self.capacity)
         self._first_tick = None
         self._relative = {}          # neighbour j -> deque of (t, measurement)
+        self._corr = []              # pending S4 corrections: (t_s, correct_fn)
+        self._corr_base = 0          # global index of self._corr[0]
+        self._pushes = 0
 
-    # -- basic bookkeeping --------------------------------------------------------
+    # -- book keeping --
     def _tick(self, t):
         return int(round(t / self.dt))
 
@@ -94,10 +62,28 @@ class HistoryBuffer:
 
     @property
     def latest(self):
-        return self._entries[-1] if self._entries else None
+        return self[len(self._entries) - 1] if self._entries else None
+
+    def _materialize(self, e):
+        end = self._corr_base + len(self._corr)
+        for g in range(e.applied, end):
+            t_s, fn = self._corr[g - self._corr_base]
+            if e.t > t_s + 1e-12:
+                e.X_prior, e.P_prior = fn(e.X_prior, e.P_prior, e.t)
+                e.X_post, e.P_post = fn(e.X_post, e.P_post, e.t)
+        e.applied = end
+        return e
+
+    def _prune_corrections(self):
+        if not self._corr or not self._entries:
+            return
+        lo = min(e.applied for e in self._entries)
+        drop = lo - self._corr_base
+        if drop > 0:
+            del self._corr[:drop]
+            self._corr_base = lo
 
     def index_of(self, t, tol=None):
-        """Index of the entry at time t (nearest tick within tol), or None if outside."""
         if not self._entries:
             return None
         tol = 0.5 * self.dt if tol is None else tol
@@ -110,12 +96,12 @@ class HistoryBuffer:
 
     def get(self, t, tol=None):
         k = self.index_of(t, tol)
-        return None if k is None else self._entries[k]
+        return None if k is None else self[k]
 
     def __getitem__(self, k):
-        return self._entries[k]
+        return self._materialize(self._entries[k])
 
-    # -- recording during normal operation ---------------------------------------
+    # -- recording during normal operation --
     def push(self, t, imu, X, P, F=None):
         """Record the state right after propagating to tick t (the prior at t)."""
         tick = self._tick(t)
@@ -129,16 +115,20 @@ class HistoryBuffer:
             self._first_tick += 1
         X, P = np.array(X, copy=True), np.array(P, copy=True)
         self._entries.append(Entry(t, imu, X, P, X.copy(), P.copy(),
-                                   None if F is None else np.array(F, copy=True)))
+                                   None if F is None else np.array(F, copy=True),
+                                   applied=self._corr_base + len(self._corr)))
         self._trim_relative()
+        self._pushes += 1
+        if self._pushes % 64 == 0:
+            self._prune_corrections()
 
     def record_update(self, event, X_post, P_post):
         """Record an update applied at the latest tick and the resulting posterior."""
-        e = self._entries[-1]
+        e = self.latest
         e.events.append(event)
         e.X_post, e.P_post = np.array(X_post, copy=True), np.array(P_post, copy=True)
 
-    # -- relative measurements (drone i's own z_ij) -------------------------------
+    # -- relative measurements (drone i's own z_ij) --
     def store_relative(self, j, t, meas):
         self._relative.setdefault(j, deque()).append((t, meas))
 
@@ -161,46 +151,34 @@ class HistoryBuffer:
             while q and q[0][0] < self.oldest_t - 1e-12:
                 q.popleft()
 
-    # -- queries used by the delay strategies ------------------------------------
+    # -- queries used by the delay strategies --
     def events_between(self, t_start, t_end):
         """Events applied strictly after t_start and up to t_end (intermediate updates)."""
         return [ev for e in self._entries if t_start + 1e-12 < e.t <= t_end + 1e-12
                 for ev in e.events]
 
-    def transition_product(self, k_from):
-        """F_{n} ... F_{k_from+1}: stored transitions from entry k_from to the latest.
-
-        For the DEKF S4 variant (D-GVIO style). Requires F to have been stored
-        at every step after k_from.
-        """
-        n = len(self._entries)
+    def transition_product(self, k_from, k_to=None):
+        """Product F_{k_to} ... F_{k_from+1} of stored transitions (k_to defaults to latest)."""
+        n = len(self._entries) if k_to is None else k_to + 1
         M = None
         for k in range(k_from + 1, n):
             F = self._entries[k].F
             if F is None:
                 raise ValueError(f"no stored F at entry {k}")
             M = F if M is None else F @ M
+        if M is None:
+            dim = self._entries[k_from].P_prior.shape[0]
+            M = np.eye(dim)
         return M
 
-    # -- S3: buffer-and-replay ----------------------------------------------------
+    # -- S3: buffer-and-replay --
     def insert_and_replay(self, event, propagate_fn: Callable, update_fn: Callable):
-        """Insert a delayed event at its own time and replay up to the present.
-
-        propagate_fn(X, P, imu, dt) -> (X, P, F_or_None)
-        update_fn(X, P, event)      -> (X, P)
-
-        Steps: start from X_prior at the event's tick, re-apply that tick's
-        events with the delayed one appended, then for every later tick
-        re-propagate with its stored IMU sample and re-apply its events. Every
-        entry is rewritten, so later delayed messages replay from the
-        corrected history.
-
-        Returns (X, P) at the latest tick, or None if the event is older than
-        the buffer horizon.
-        """
+        """S3: insert a delayed event at its own tick, then re-propagate and re-apply every later update."""
         k0 = self.index_of(event.t_meas)
         if k0 is None:
             return None
+        for k in range(k0, len(self._entries)):   # bring the history up to date
+            self[k]
         e = self._entries[k0]
         e.events.append(event)
         X, P = e.X_prior.copy(), e.P_prior.copy()
@@ -216,39 +194,21 @@ class HistoryBuffer:
             e.X_post, e.P_post = X.copy(), P.copy()
         return X, P
 
-    # -- S4: transport a past correction through the history ---------------------
+    # -- S4: transport a past correction through the history --
     def apply_correction(self, event, X0_post, P0_post, correct_fn: Callable):
-        """Record a delayed update computed at the event's tick and carry it forward.
-
-        X0_post, P0_post : posterior at t_meas after the delayed update
-                           (computed by the filter from self.get(t_meas)).
-        correct_fn(X, P, k) -> (X, P)
-            Applies the transported correction to a stored state at entry k,
-            e.g. for the DInEKF:
-                X <- Exp(Phi(t_k - t_s) delta) X,
-                P <- P - Phi (P(t_s) - P+(t_s)) Phi^T.
-
-        Every later entry (prior and posterior) is corrected, not just the
-        latest. Otherwise a second delayed message would be fused against a
-        stale, uncorrected state and re-apply part of the same correction.
-        No re-propagation and no re-application of updates happen, which is
-        what makes S4 cheap. Do not mix S3 and S4 in one run.
-
-        Returns (X, P) at the latest tick, or None if outside the horizon.
-        """
+        """S4: record the posterior (X0_post, P0_post) at the event's tick and transport it forward."""
         k0 = self.index_of(event.t_meas)
         if k0 is None:
             return None
-        e = self._entries[k0]
+        e = self[k0]
         e.events.append(event)
         e.X_post, e.P_post = np.array(X0_post, copy=True), np.array(P0_post, copy=True)
-        for k in range(k0 + 1, len(self._entries)):
-            e = self._entries[k]
-            e.X_prior, e.P_prior = correct_fn(e.X_prior, e.P_prior, k)
-            e.X_post, e.P_post = correct_fn(e.X_post, e.P_post, k)
-        return self._entries[-1].X_post.copy(), self._entries[-1].P_post.copy()
+        self._corr.append((e.t, correct_fn))
+        e.applied = self._corr_base + len(self._corr)
+        last = self.latest                        # materializes the newest entry only
+        return last.X_post.copy(), last.P_post.copy()
 
     def overwrite_latest(self, X, P):
         """Set the latest posterior (used after S4 transport or an S1 update)."""
-        e = self._entries[-1]
+        e = self.latest
         e.X_post, e.P_post = np.array(X, copy=True), np.array(P, copy=True)

@@ -86,7 +86,7 @@ def test_transition_product_order():
     Fs = [rng.normal(size=(9, 9)) for _ in range(6)]
     buf = filled(6, F=lambda k: Fs[k])
     np.testing.assert_allclose(buf.transition_product(2), Fs[5] @ Fs[4] @ Fs[3])
-    assert buf.transition_product(5) is None
+    np.testing.assert_array_equal(buf.transition_product(5), np.eye(9))   # empty product
     buf2 = filled(4)
     with pytest.raises(ValueError):
         buf2.transition_product(0)
@@ -163,8 +163,8 @@ def run_filter(sim, gps_ticks, arrival, strategy="S3", n_steps=150, horizon=1.0,
                 delta = lie.right_error(e.X_post, Xs_post)
                 dP, t_s = e.P_post - Ps_post, e.t
 
-                def correct_fn(Xk, Pk, k):
-                    Fk = lie.Phi(buf[k].t - t_s)
+                def correct_fn(Xk, Pk, t_k):
+                    Fk = lie.Phi(t_k - t_s)
                     return lie.right_correct(Xk, Fk @ delta), Pk - Fk @ dP @ Fk.T
 
                 X, P = buf.apply_correction(ev, Xs_post, Ps_post, correct_fn)
