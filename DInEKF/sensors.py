@@ -1,30 +1,8 @@
-"""Simulated sensors that turn PyBullet ground truth into noisy measurements.
-
-IMU model (zero bias):
-
-    omega_m = omega + n_omega        (gyroscope, body frame)
-    a_m     = a     + n_a            (accelerometer, body-frame specific force)
-
-where the true specific force is a = R^T (p_ddot - g), with g the world-frame
-gravity vector. Noise is white Gaussian, specified as a continuous-time noise
-density: a sample taken at period dt has standard deviation density / sqrt(dt).
-For the filter's process noise use `IMU.noise_psd()` (continuous-time PSD) and
-discretize as Q_d = G Q_c G^T dt. Each IMU sample describes the interval
-[t - dt, t]; see `IMU.measure`.
-
-GPS model (anchor drone):
-
-    z_k = p(t_k) + n_k,   delivered at t_k + tau_GPS (timestamp t_k retained)
-
-Relative-position model (range + bearing, body frame of observer i):
-
-    z_ij = R_i^T (p_j - p_i) + n,   available immediately (no delay).
-    Communication delay of neighbour estimates is modelled in comms.py.
-
-Conventions in gym-pybullet-drones follow:
-    quaternion  (x, y, z, w), body-to-world
-    velocity    world frame
-    ang. vel.   world frame
+"""
+Simulated sensors that turn gym-pybullet-drones ground truth into noisy measurements:
+a zero-bias IMU, an anchor GPS with fixed delay, and a body-frame range-bearing sensor.
+Noise is white Gaussian; IMU noise is a continuous-time density (per-sample std = density / sqrt(dt)).
+PyBullet conventions: (x, y, z, w) body-to-world quaternions, world-frame linear and angular velocity.
 """
 
 from dataclasses import dataclass
@@ -32,12 +10,37 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from lie import so3_log
+
 GRAVITY = np.array([0.0, 0.0, -9.8])  # world frame, matches BaseAviary.G
 
 
 def quat_to_rot(quat):
     """ Body-to-world rotation matrix from a PyBullet (x, y, z, w) quaternion """
-    return Rotation.from_quat(quat).as_matrix()
+    x, y, z, w = np.asarray(quat, float) / np.linalg.norm(quat)
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def rot_to_quat(R):
+    """ PyBullet (x, y, z, w) quaternion from a rotation matrix (Shepperd's method) """
+    R = np.asarray(R, float)
+    tr = np.trace(R)
+    if tr > 0:
+        s = 2.0 * np.sqrt(tr + 1.0)
+        q = [(R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s, 0.25 * s]
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2])
+        q = [0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s, (R[2, 1] - R[1, 2]) / s]
+    elif R[1, 1] > R[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2])
+        q = [(R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s, (R[0, 2] - R[2, 0]) / s]
+    else:
+        s = 2.0 * np.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1])
+        q = [(R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s, (R[1, 0] - R[0, 1]) / s]
+    return np.array(q)
 
 
 class Gyroscope:
@@ -57,12 +60,6 @@ class Gyroscope:
         return R.T @ np.asarray(ang_vel_world, float)       # Ground truth angular vel values
 
     def measure(self, R, ang_vel_world, dt):
-        """Standalone use only: instantaneous rate at the sample time.
-
-        `IMU.measure` does NOT call this; it derives the rate from consecutive
-        attitudes so it matches the filter's discrete propagation. Do not use
-        this method to drive the filter.
-        """
         return self.true_value(R, ang_vel_world) + self.rng.normal(0.0, self.std(dt))       # Angular vel in body frame and adding noise
 
 
@@ -95,27 +92,7 @@ class IMUMeasurement:
 
 
 class IMU:
-    """Zero-bias IMU combining a gyroscope and an accelerometer.
-
-    PyBullet does not report acceleration, so the IMU differentiates the
-    world-frame velocity (and attitude) between consecutive samples. Call
-    `measure` once per sample period, after `env.step()`, with the current
-    ground truth; the returned sample propagates the filter from t - dt to t.
-    On the first call (or after `reset`) the drone is assumed at rest.
-
-    Parameters
-    ----------
-    dt : float
-        Sample period in seconds (e.g. 1 / env.CTRL_FREQ).
-    gyro_noise_density : float or array_like (3,)
-        rad/s/sqrt(Hz).
-    accel_noise_density : float or array_like (3,)
-        m/s^2/sqrt(Hz).
-    gravity : array_like (3,)
-        World-frame gravity vector.
-    seed : int or numpy.random.Generator, optional
-        Seed for reproducible noise; both sensors share one generator.
-    """
+    """Zero-bias IMU that differentiates consecutive PyBullet attitudes and velocities (PyBullet reports no acceleration). """
 
     def __init__(self, dt, gyro_noise_density, accel_noise_density,
                  gravity=GRAVITY, seed=None):
@@ -130,13 +107,6 @@ class IMU:
         self._prev_vel = None
 
     def noise_covariance(self):
-        """Per-sample (discrete) 6x6 covariance diag(density^2 / dt).
-
-        This is the variance of each noisy sample. For filter process noise,
-        use `noise_psd()` (continuous) and discretize as Q_d = G Q_c G^T dt,
-        or use this matrix with G scaled by dt. Do not combine this matrix
-        with an extra factor of dt.
-        """
         Q = np.zeros((6, 6))
         Q[:3, :3] = self.gyroscope.covariance(self.dt)
         Q[3:, 3:] = self.accelerometer.covariance(self.dt)
@@ -148,19 +118,6 @@ class IMU:
                                        self.accelerometer.noise_density]) ** 2)
 
     def measure(self, quat, vel_world, ang_vel_world=None, t=0.0):
-        """Return the IMU sample describing the interval [t - dt, t].
-
-        Gyro and accelerometer are computed from the previous and current
-        ground-truth states so that the filter's discrete propagation
-            R <- R Exp(omega_m dt),   v <- v + (R a_m + g) dt
-        (with R taken at the START of the interval) reproduces the true
-        rotation and velocity exactly when noise is zero. The filter must
-        therefore use this sample to propagate from t - dt to t.
-
-        On the first call (or after `reset`) the drone is assumed at rest:
-        the gyro uses `ang_vel_world` if given and the accelerometer reads
-        -R^T g.
-        """
         R = quat_to_rot(quat)
         vel_world = np.asarray(vel_world, float)
         if self._prev_R is None:
@@ -168,7 +125,7 @@ class IMU:
             omega_b = R.T @ np.asarray(w_world, float)
             acc_world, R_acc = np.zeros(3), R
         else:
-            omega_b = Rotation.from_matrix(self._prev_R.T @ R).as_rotvec() / self.dt
+            omega_b = so3_log(self._prev_R.T @ R) / self.dt
             acc_world, R_acc = (vel_world - self._prev_vel) / self.dt, self._prev_R
         self._prev_R, self._prev_vel = R.copy(), vel_world.copy()
 
@@ -190,30 +147,6 @@ class GPSMeasurement:
 
 
 class GPS:
-    """World-frame position sensor with white noise and fixed delivery delay.
-
-    Model:  z_k = p(t_k) + n_k,   n_k ~ N(0, diag(noise_std^2)),
-            t_arrival,k = t_k + delay.
-
-    The sample timestamp t_k is kept on each measurement so the filter can
-    buffer and repropagate instead of treating stale fixes as current.
-
-    Usage: call `step(pos_world, t)` every simulation/control tick. It samples
-    a new fix whenever a GPS period has elapsed and returns the list of fixes
-    whose arrival time has been reached (usually empty).
-
-    Parameters
-    ----------
-    rate : float
-        Sample rate in Hz (e.g. 5.0). Must not exceed the rate `step` is called at.
-    noise_std : float or array_like (3,)
-        Per-sample position noise standard deviation in m.
-    delay : float
-        Delivery latency tau_GPS in s (0 for no delay).
-    dropout_prob : float
-        Probability that an individual fix is lost (0 for none).
-    seed : int or numpy.random.Generator, optional
-    """
 
     def __init__(self, rate, noise_std, delay=0.0, dropout_prob=0.0, seed=None):
         self.period = 1.0 / float(rate)
@@ -282,59 +215,6 @@ class RelativeMeasurement:
 
 
 class RangeBearingSensor:
-    """Relative-position sensor: UWB-like range noise + camera-like bearing noise.
-
-    Drone i observes neighbour j in its own body frame:
-
-        y      = R_i^T (p_j - p_i),   r = ||y||,   u = y / r
-        r_m    = r + n_r,                         n_r ~ N(0, range_std^2)
-        u_m    = Exp(n_b_perp) u,                 n_b_perp ~ N(0, bearing_std^2) on the
-                                                  two axes perpendicular to u
-        z      = r_m u_m
-
-    So the noise is anisotropic: range_std (m) along the line of sight and
-    roughly r * bearing_std (m) across it. Near pairs are dominated by UWB
-    range noise, far pairs by bearing noise. The matching linearized
-    covariance (body frame of i) is
-
-        Sigma = range_std^2 u u^T + (r bearing_std)^2 (I - u u^T),
-
-    available from `covariance(z)`. Evaluate it at the PREDICTED vector
-    z_hat = R_hat_i^T (p_hat_j - p_hat_i), not the measured one. In the
-    right-invariant innovation X_hat Y - b the noise enters as R_hat_i n, so
-    the filter must use R_hat_i Sigma R_hat_i^T.
-
-    Measurements are available immediately (sensor on board). Only the
-    neighbour's estimate (X_hat_j, P_j) is delayed, through comms.py.
-
-    Usage: call `step(positions, quats, t)` every tick with all drones' ground
-    truth. It samples every ordered pair (i, j) in `pairs` that is within
-    `max_range` once per sensor period and returns the measurements whose
-    arrival time has been reached.
-
-    Parameters
-    ----------
-    rate : float
-        Sample rate in Hz.
-    range_std : float
-        Range noise standard deviation, m (UWB: ~0.05-0.1).
-    bearing_std : float
-        Bearing noise standard deviation per perpendicular axis, rad
-        (camera: ~0.005-0.02).
-    max_range : float
-        Pairs farther apart than this are not observed.
-    pairs : iterable of (i, j), optional
-        Ordered (observer, target) pairs. Default: all i != j. For the diamond
-        with a cycle communication graph pass `CYCLE_PAIRS`: a measurement of
-        j is only usable if drone i also receives j's estimate.
-    delay : float
-        Sensor processing latency only, s (default 0). NOT the communication
-        delay of the study, which belongs to neighbour-estimate messages in
-        comms.py.
-    dropout_prob : float
-        Probability that an individual measurement is lost.
-    seed : int or numpy.random.Generator, optional
-    """
 
     def __init__(self, rate, range_std, bearing_std, max_range=np.inf, pairs=None,
                  delay=0.0, dropout_prob=0.0, seed=None):
