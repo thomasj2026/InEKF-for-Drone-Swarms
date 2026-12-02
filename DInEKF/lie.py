@@ -1,39 +1,8 @@
-"""Lie-group utilities for SO(3) and SE_2(3), plus right-invariant InEKF helpers.
-
-Conventions (used everywhere in this project)
----------------------------------------------
-Extended pose (5x5):
-
-        [ R  v  p ]
-    X = [ 0  1  0 ]  in SE_2(3),   R in SO(3), v, p in R^3 (world frame)
-        [ 0  0  1 ]
-
-Tangent vector ordering:  xi = [phi; nu; rho]  (rotation, velocity, position), 9x1.
-
-Right-invariant error (world frame), "truth relative to estimate":
-
-    X = Exp(e) X_hat      <=>     e = Log(X X_hat^{-1})  ( = -Log(X_hat X^{-1}) )
-
-so a measurement residual z = y - h(X_hat) linearizes as z ~ H e, and the
-Kalman correction is applied on the left:
-
-    X_hat+ = Exp(K z) X_hat.
-
-This is the README's eta = X_hat X^{-1} with e = -Log(eta); the sign flip only
-makes the update read like a standard EKF and does not change NEES or the
-log-linear property (both are invariant to e -> -e).
-
-Discrete IMU propagation (matches sensors.IMU, R taken at the START of the
-interval):
-
-    R+ = R Exp(w dt),  v+ = v + (R a + g) dt,  p+ = p + v dt + 1/2 (R a + g) dt^2
-
-For this map the right-invariant error obeys e+ = Phi(dt) e EXACTLY (not just
-to first order), with Phi(dt) = expm(A dt) and the constant
-A = [[0,0,0],[g^,0,0],[0,I,0]]  (bias-free model).
-
-Quaternions elsewhere in the project are PyBullet (x, y, z, w); this module
-works with rotation matrices only.
+"""
+Lie-group utilities for SO(3) and SE_2(3) (X = [[R, v, p], [0, 1, 0], [0, 0, 1]], tangent order
+[phi; nu; rho]) plus right-invariant InEKF helpers. The error is e = Log(X X_hat^{-1}) so X = Exp(e) X_hat,
+residuals linearize as z ~ H e, and corrections are applied on the left: X_hat+ = Exp(K z) X_hat.
+For the discrete IMU step (R at the start of the interval) e+ = Phi(dt) e holds exactly; rotations only, no quaternions.
 """
 
 import numpy as np
@@ -42,9 +11,7 @@ _EPS = 1e-8          # threshold for small-angle Taylor expansions
 GRAVITY = np.array([0.0, 0.0, -9.8])
 
 
-# ----------------------------------------------------------------------------
-# SO(3)
-# ----------------------------------------------------------------------------
+# -- SO(3) --
 
 def hat3(a):
     """3-vector -> 3x3 skew-symmetric matrix, hat3(a) @ b = a x b."""
@@ -92,7 +59,7 @@ def so3_log(R):
         k = int(np.argmax(np.diag(B)))
         n = B[:, k] / np.sqrt(max(B[k, k], 1e-300))
         n /= np.linalg.norm(n)
-        # resolve the sign with the (small) antisymmetric part
+
         if n @ vee3(R - R.T) < 0:
             n = -n
         return th * n
@@ -100,7 +67,7 @@ def so3_log(R):
 
 
 def so3_jl(phi):
-    """Left Jacobian of SO(3):  Exp(phi + d) ~ Exp(J_l(phi) d) Exp(phi)."""
+    """Left Jacobian of SO(3)"""
     phi = np.asarray(phi, float)
     _, b, c = _coefs(np.linalg.norm(phi))
     K = hat3(phi)
@@ -108,18 +75,17 @@ def so3_jl(phi):
 
 
 def so3_jr(phi):
-    """Right Jacobian of SO(3):  J_r(phi) = J_l(-phi)."""
+    """Right Jacobian of SO(3)"""
     return so3_jl(-np.asarray(phi, float))
 
 
 def so3_jl_inv(phi):
-    """Inverse left Jacobian of SO(3) (solved numerically; robust near pi)."""
+    """Inverse left Jacobian of SO(3)"""
     return np.linalg.solve(so3_jl(phi), np.eye(3))
 
 
-# ----------------------------------------------------------------------------
-# SE_2(3)
-# ----------------------------------------------------------------------------
+
+# -- SE_2(3) --
 
 def make(R, v, p):
     """Build a 5x5 SE_2(3) element."""
@@ -131,7 +97,7 @@ def make(R, v, p):
 
 
 def unpack(X):
-    """5x5 SE_2(3) element -> (R, v, p) (views copied)."""
+    """5x5 SE_2(3) element -> (R, v, p)"""
     return X[:3, :3].copy(), X[:3, 3].copy(), X[:3, 4].copy()
 
 
@@ -153,12 +119,12 @@ def hat(xi):
 
 
 def vee(M):
-    """5x5 Lie-algebra matrix -> 9-vector [phi; nu; rho]."""
+    """5x5 Lie-algebra matrix -> 9-vector [phi; nu; rho]"""
     return np.concatenate([vee3(M[:3, :3]), M[:3, 3], M[:3, 4]])
 
 
 def exp(xi):
-    """Exponential map R^9 -> SE_2(3)."""
+    """Exponential map R^9 -> SE_2(3)"""
     xi = np.asarray(xi, float)
     phi, nu, rho = xi[0:3], xi[3:6], xi[6:9]
     J = so3_jl(phi)
@@ -166,7 +132,7 @@ def exp(xi):
 
 
 def log(X):
-    """Logarithm map SE_2(3) -> R^9 (rotation part in |phi| <= pi)."""
+    """Logarithm map SE_2(3) -> R^9"""
     R, v, p = unpack(X)
     phi = so3_log(R)
     J = so3_jl(phi)
@@ -186,7 +152,7 @@ def adjoint(X):
 
 
 def _Q(phi, rho):
-    """Barfoot's Q(phi, rho): off-diagonal block of the SE(3)-type left Jacobian."""
+    """Barfoot's Q(phi, rho): off-diagonal block of the SE(3)-type left Jacobian"""
     th = np.linalg.norm(phi)
     P, Rh = hat3(phi), hat3(rho)
     PR, RP = P @ Rh, Rh @ P
@@ -207,7 +173,7 @@ def _Q(phi, rho):
 
 
 def jl(xi):
-    """Left Jacobian of SE_2(3):  Exp(xi + d) ~ Exp(J_l(xi) d) Exp(xi)."""
+    """Left Jacobian of SE_2(3)"""
     xi = np.asarray(xi, float)
     phi, nu, rho = xi[0:3], xi[3:6], xi[6:9]
     J3 = so3_jl(phi)
@@ -225,9 +191,7 @@ def jl_inv(xi):
     return np.linalg.solve(jl(xi), np.eye(9))
 
 
-# ----------------------------------------------------------------------------
-# Right-invariant InEKF helpers (bias-free)
-# ----------------------------------------------------------------------------
+# -- Right-invariant InEKF helpers (bias-free) --
 
 def right_error(X_hat, X):
     """Right-invariant error e = Log(X X_hat^{-1}) (world frame), so X = Exp(e) X_hat."""
@@ -267,17 +231,7 @@ def propagate(X, gyro, accel, dt, g=GRAVITY):
 
 
 def process_noise(X_hat, dt, noise_psd, g=GRAVITY):
-    """Discrete process-noise covariance Q_d for the right-invariant error.
-
-    Body-frame IMU noise w = [n_gyro; n_accel] enters as  e_dot = A e + Ad_{X_hat} L w,
-    with L mapping gyro noise to phi and accel noise to nu (sign is irrelevant
-    for a covariance). First-order discretization:
-        Q_d = Phi Ad L Q_c L^T Ad^T Phi^T dt.
-    Note Q_d DEPENDS on X_hat through the adjoint; only the mean transport is
-    estimate-free.
-
-    noise_psd : 6x6 continuous PSD (sensors.IMU.noise_psd()).
-    """
+    """Discrete process-noise covariance Q_"""
     L = np.zeros((9, 6))
     L[0:3, 0:3] = np.eye(3)
     L[3:6, 3:6] = np.eye(3)
@@ -286,16 +240,9 @@ def process_noise(X_hat, dt, noise_psd, g=GRAVITY):
     return F @ G @ noise_psd @ G.T @ F.T * dt
 
 
-# ----------------------------------------------------------------------------
-# Measurement models and Jacobians (residual z = y - h(X_hat) ~ H e)
-# ----------------------------------------------------------------------------
+# -- Measurement models and Jacobians --
 
 def gps_model(X_hat):
-    """GPS y = p (world frame).
-
-    Returns (y_hat, H) with H = [ -[p_hat]x, 0, I ]. Depends on p_hat (not R_hat).
-    Place the world origin near the flight area to keep |p_hat| small.
-    """
     _, _, p = unpack(X_hat)
     H = np.zeros((3, 9))
     H[:, 0:3] = -hat3(p)
@@ -304,17 +251,6 @@ def gps_model(X_hat):
 
 
 def relative_model(X_hat_i, X_hat_j):
-    """Relative position y = R_i^T (p_j - p_i), body frame of observer i.
-
-    Returns (y_hat, H_i, H_j), with residual z = y - y_hat ~ H_i e_i + H_j e_j + n:
-
-        H_i = R_hat_i^T [ [p_hat_j]x, 0, -I ],     H_j = -H_i.
-
-    Equivalently, the world-frame residual R_hat_i z ~ W (e_i - e_j) with
-    W = [ [p_hat_j]x, 0, -I ], which involves neither R_hat_i nor p_hat_i: only
-    the neighbour estimate p_hat_j. Use the body-frame noise Sigma directly
-    with this (body-frame) H.
-    """
     Ri, _, pi = unpack(X_hat_i)
     _, _, pj = unpack(X_hat_j)
     W = np.zeros((3, 9))
@@ -325,10 +261,6 @@ def relative_model(X_hat_i, X_hat_j):
 
 
 def magnetometer_model(X_hat, m_world):
-    """Magnetometer y = R^T m (body frame). Returns (y_hat, H), H = R_hat^T [ [m]x, 0, 0 ].
-
-    The world-frame residual R_hat z ~ [m]x phi is constant (right-invariant observation).
-    """
     R, _, _ = unpack(X_hat)
     m = np.asarray(m_world, float)
     H = np.zeros((3, 9))
