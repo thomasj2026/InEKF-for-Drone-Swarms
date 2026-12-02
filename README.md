@@ -9,9 +9,10 @@ Official implementation of **"TODO: Paper Title"**, submitted to *TODO: Conferen
 
 **Authors:** Thomas Istvan, TODO
 
-> **Status:** under active development. The Lie-group core (`lie.py`) and the
-> sensor models (`sensors.py`) are complete and tested. The distributed
-> estimators, communication model, and experiment scripts are in progress.
+> **Status:** under active development. The Lie-group core (`lie.py`), the
+> sensor models (`sensors.py`) and the communication model (`comms.py`) are
+> complete and tested. The distributed estimators and experiment scripts are
+> in progress.
 
 ---
 
@@ -48,8 +49,9 @@ The simulation is built on [gym-pybullet-drones](https://github.com/learnsyslab/
 │   ├── lie.py           # SO(3)/SE_2(3) maps, Jacobians, adjoint; right-invariant
 │   │                    # propagation, process noise, measurement models
 │   ├── sensors.py       # IMU, GPS (delay/dropout), range-bearing sensor
+│   ├── buffer.py        # per-drone history for delayed fusion (S3 replay, S4 transport)
 │   ├── estimators/      # (WIP) centralized / distributed InEKF
-│   ├── comms.py         # (WIP) delayed neighbour-estimate messaging
+│   ├── comms.py         # delayed/lossy neighbour-estimate network (jitter, drops, FIFO)
 │   └── simulation.py    # (WIP) experiment driver
 ├── unit_tests/          # math + PyBullet integration tests
 ├── gym-pybullet-drones/ # simulator (git submodule)
