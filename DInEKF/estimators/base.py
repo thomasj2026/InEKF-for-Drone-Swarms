@@ -8,6 +8,7 @@ Each tick call propagate, store_relative, update_gps, broadcast, then on_neighbo
 import time
 
 import numpy as np
+from scipy.stats import chi2
 
 import lie
 from buffer import HistoryBuffer, Event
@@ -16,28 +17,53 @@ STRATEGIES = ("ignore", "discard", "replay", "transport")   # S1, S2, S3, S4
 
 
 def _sym(P):
-    return 0.5 * (P + P.T)
+    return 0.5 * (P + np.swapaxes(P, -1, -2))       # also symmetrizes a split-CI stack [P, P_ind]
+
+
+def _total(P):
+    """Total covariance of a plain 9x9 P or of a split-CI stack [P_total, P_independent]."""
+    return P[0] if P.ndim == 3 else P
 
 
 class DistributedFilter:
     """One drone's distributed filter, started from (X0, P0) in its own error coordinates, with IMU noise PSD
     `imu_psd`, optional `gps_cov`, and `rel_cov_fn(z)` for relative measurements. `strategy` selects the delay
-    handling ('ignore', 'discard', 'replay', 'transport' = S1-S4) and `fusion` 'ci' or 'naive'; `horizon` must
-    cover the largest delay plus jitter.
+    handling ('ignore', 'discard', 'replay', 'transport' = S1-S4) and `fusion` 'ci', 'split_ci' or 'naive';
+    `horizon` must cover the largest delay plus jitter.
+
+    With 'split_ci' the covariance is carried as a stack [P_total, P_independent] (self.P has shape (2, 9, 9);
+    `cov` is always the 9x9 total). The independent part holds what is known not to be shared with any
+    neighbour: the initial error, this drone's IMU process noise and its own GPS / relative-measurement noise.
+    Everything received from neighbours goes into the dependent part P_total - P_independent, and only that
+    part is inflated by CI. Propagation, the Joseph update and the S4 correction act on both layers alike.
+
+    `gate_prob` (e.g. 0.999) enables chi-square innovation gating against thr = chi2.ppf(gate_prob, 3). An
+    innovation with squared Mahalanobis distance d2 > thr is either down-weighted (`gate_mode='inflate'`, default:
+    its noise is scaled by d2 / thr, which caps any single measurement's influence at the gate level) or skipped
+    (`gate_mode='reject'`). Hard rejection locks the filter out when it is far from convergence (e.g. a 170 deg
+    initial yaw error, where the linearized innovation covariance is far too small), so it is kept only as an
+    ablation. The test uses the uninflated innovation covariance (H P H^T + neighbour + sensor noise), so CI
+    inflation cannot hide an outlier, and applies on every path (live, S3 replay, S4 transport), since all go
+    through `_gps_update` / `_fuse_neighbour`.
     """
 
     name = "base"
 
     def __init__(self, drone_id, X0, P0, dt, imu_psd, gps_cov=None, rel_cov_fn=None,
                  strategy="replay", max_age=0.1, horizon=0.6, fusion="ci",
-                 ci_omega=None, rel_tol=None, gravity=lie.GRAVITY):
+                 ci_omega=None, ci_criterion="det", rel_tol=None, gravity=lie.GRAVITY, gate_prob=None,
+                 gate_mode="inflate"):
         if strategy not in STRATEGIES:
             raise ValueError(f"strategy must be one of {STRATEGIES}")
-        if fusion not in ("ci", "naive"):
-            raise ValueError("fusion must be 'ci' or 'naive'")
+        if fusion not in ("ci", "split_ci", "naive"):
+            raise ValueError("fusion must be 'ci', 'split_ci' or 'naive'")
+        if ci_criterion not in ("det", "trace"):
+            raise ValueError("ci_criterion must be 'det' or 'trace'")
         self.id = int(drone_id)
         self.X = np.array(X0, float)
         self.P = _sym(np.array(P0, float))
+        if fusion == "split_ci":                     # initial errors are independent across drones
+            self.P = np.stack([self.P, self.P])
         self.dt = float(dt)
         self.imu_psd = np.asarray(imu_psd, float)
         self.gps_cov = None if gps_cov is None else np.asarray(gps_cov, float)
@@ -46,12 +72,21 @@ class DistributedFilter:
         self.max_age = float(max_age)
         self.fusion = fusion
         self.ci_omega = ci_omega
+        # 'det' is invariant to the choice of error coordinates (and so to the world origin for the
+        # right-invariant DInEKF); 'trace' mixes rad^2 with m^2 and is kept only as an ablation
+        self.ci_criterion = ci_criterion
         self.rel_tol = 0.5 * dt if rel_tol is None else float(rel_tol)
         self.g = np.asarray(gravity, float)
         self.t = None
         self.buffer = HistoryBuffer(dt, horizon)
+        if gate_mode not in ("inflate", "reject"):
+            raise ValueError("gate_mode must be 'inflate' or 'reject'")
+        self.gate_prob = gate_prob if gate_prob else None
+        self.gate_mode = gate_mode
+        self._gate_thr = float(chi2.ppf(self.gate_prob, 3)) if self.gate_prob else None
         self.stats = {"msgs": 0, "fused": 0, "dropped_stale": 0, "dropped_nomeas": 0,
-                      "gps": 0, "replay_steps": 0, "delayed": 0, "delay_cpu_s": 0.0}
+                      "gps": 0, "replay_steps": 0, "delayed": 0, "delay_cpu_s": 0.0,
+                      "gated_gps": 0, "gated_neighbour": 0}
 
     # -- Geometry --
     def _transition(self, X, gyro, accel, dt):
@@ -71,6 +106,14 @@ class DistributedFilter:
 
     def _transport_matrix(self, t_s, t_k):
         raise NotImplementedError
+
+    def _transport_fn(self, k0, t_s):
+        """t_k -> transport matrix from t_s, for a correction created now at buffer entry k0.
+
+        S4 corrections are applied lazily, possibly after t_s has left the buffer, so anything
+        read from the buffer must be captured here. The default suits closed-form transports.
+        """
+        return lambda t_k: self._transport_matrix(t_s, t_k)
 
     def _delta(self, X_new, X_old):
         """Correction delta with X_new = retract(X_old, delta)."""
@@ -96,51 +139,105 @@ class DistributedFilter:
         self.buffer.push(self.t, imu, self.X, self.P, F=F)
 
     # -- Updates --
+    @property
+    def cov(self):
+        """9x9 total covariance (also for split CI)."""
+        return _total(self.P)
+
     @staticmethod
     def _kalman(P, H, r, S_extra):
-        """Joseph-form update; returns (delta, P+). S_extra = everything but H P H^T."""
-        S = H @ P @ H.T + S_extra
-        K = np.linalg.solve(S, H @ P).T
-        I_KH = np.eye(P.shape[0]) - K @ H
+        """Joseph-form update; returns (delta, P+). S_extra = everything but H P H^T.
+
+        For a split-CI stack the gain comes from the total and both layers get the same Joseph update,
+        so S_extra must be independent noise (true for GPS and for this drone's own sensor noise).
+        """
+        Pt = _total(P)
+        S = H @ Pt @ H.T + S_extra
+        K = np.linalg.solve(S, H @ Pt).T
+        I_KH = np.eye(Pt.shape[0]) - K @ H
         return K @ r, _sym(I_KH @ P @ I_KH.T + K @ S_extra @ K.T)
+
+    def _gate(self, r, S, kind):
+        """Chi-square gate on innovation r with covariance S: the factor to scale the measurement noise by
+        (1 = accept as is, d2 / thr = down-weight), or None to skip the update ('reject' mode).
+
+        Counts every evaluation that trips the gate, so an event re-evaluated during S3 replay can be counted
+        more than once.
+        """
+        if self._gate_thr is None:
+            return 1.0
+        d2 = float(r @ np.linalg.solve(S, r))
+        if d2 <= self._gate_thr:
+            return 1.0
+        self.stats[f"gated_{kind}"] += 1
+        return None if self.gate_mode == "reject" else d2 / self._gate_thr
 
     def _gps_update(self, X, P, pos):
         y_hat, H = self._gps_model(X)
-        delta, P = self._kalman(P, H, np.asarray(pos) - y_hat, self.gps_cov)
+        r = np.asarray(pos) - y_hat
+        scale = self._gate(r, H @ _total(P) @ H.T + self.gps_cov, "gps")
+        if scale is None:
+            return X, P
+        delta, P = self._kalman(P, H, r, scale * self.gps_cov)
         return self._retract(X, delta), P
 
     def _fuse_neighbour(self, X, P, msg, z):
         """Relative-measurement update using the neighbour estimate (X_j, P_j); only this drone is updated.
-        CI inflates P_i by 1/w and P_j by 1/(1-w), with w minimizing trace(P_i+) unless `ci_omega` is fixed;
+        CI inflates P_i by 1/w and P_j by 1/(1-w), with w minimizing det(P_i+) (or trace, `ci_criterion`) unless
+        `ci_omega` is fixed;
         'naive' fusion skips the inflation.
         """
         y_hat, Hi, Hj = self._relative_model(X, msg.X_hat)
         Sigma = self.rel_cov_fn(y_hat)
         r = np.asarray(z) - y_hat
-        Rj = Hj @ msg.P @ Hj.T
+        Rj = Hj @ _total(np.asarray(msg.P)) @ Hj.T
+        scale = self._gate(r, Hi @ _total(P) @ Hi.T + Rj + Sigma, "neighbour")
+        if scale is None:
+            return X, P
+        Rj, Sigma = scale * Rj, scale * Sigma        # down-weight an implausible innovation (scale = 1 if not)
         if self.fusion == "naive":
             delta, P = self._kalman(P, Hi, r, Rj + Sigma)
             return self._retract(X, delta), P
 
-        def post(w):
-            return self._kalman(P / w, Hi, r, Rj / (1.0 - w) + Sigma)
+        if self.fusion == "split_ci":
+            # split CI: inflate only the dependent layers; this drone's independent layer and the sensor
+            # noise are not inflated. The neighbour's whole estimate becomes dependent after fusion.
+            P_ind, P_dep = P[1], P[0] - P[1]
+            Pj = np.asarray(msg.P, float)
+            Rj_ind, Rj_dep = scale * (Hj @ Pj[1] @ Hj.T), scale * (Hj @ (Pj[0] - Pj[1]) @ Hj.T)
+
+            def post(w):
+                P1 = P_dep / w + P_ind
+                S_extra = Rj_dep / (1.0 - w) + Rj_ind + Sigma
+                K = np.linalg.solve(Hi @ P1 @ Hi.T + S_extra, Hi @ P1).T
+                I_KH = np.eye(P1.shape[0]) - K @ Hi
+                tot = I_KH @ P1 @ I_KH.T + K @ S_extra @ K.T
+                ind = I_KH @ P_ind @ I_KH.T + K @ Sigma @ K.T
+                return K @ r, _sym(np.stack([tot, ind]))
+        else:
+            def post(w):
+                return self._kalman(P / w, Hi, r, Rj / (1.0 - w) + Sigma)
+
+        def cost(w):
+            Pw = _total(post(w)[1])
+            return np.linalg.slogdet(Pw)[1] if self.ci_criterion == "det" else np.trace(Pw)
 
         if self.ci_omega is not None:
             w = float(self.ci_omega)
-        else:                                    # golden-section search on trace(P+)
+        else:                                    # golden-section search on the CI cost
             a, b = 0.02, 0.98
             gr = 0.5 * (np.sqrt(5.0) - 1.0)
             c, d = b - gr * (b - a), a + gr * (b - a)
-            fc, fd = np.trace(post(c)[1]), np.trace(post(d)[1])
+            fc, fd = cost(c), cost(d)
             for _ in range(20):                  # interval shrinks to ~1e-4
                 if fc < fd:
                     b, d, fd = d, c, fc
                     c = b - gr * (b - a)
-                    fc = np.trace(post(c)[1])
+                    fc = cost(c)
                 else:
                     a, c, fc = c, d, fd
                     d = a + gr * (b - a)
-                    fd = np.trace(post(d)[1])
+                    fd = cost(d)
             w = 0.5 * (a + b)
         delta, P = post(w)
         return self._retract(X, delta), P
@@ -233,10 +330,10 @@ class DistributedFilter:
         X0p, P0p = self._apply_event(e0.X_post, e0.P_post, ev)
         delta = self._delta(X0p, e0.X_post)
         dP = e0.P_post - P0p
-        t_s = e0.t
+        transport = self._transport_fn(k0, e0.t)
 
         def correct(X, P, t_k):
-            Phi = self._transport_matrix(t_s, t_k)
+            Phi = transport(t_k)
             return self._retract(X, Phi @ delta), _sym(P - Phi @ dP @ Phi.T)
 
         return self.buffer.apply_correction(ev, X0p, P0p, correct)
@@ -248,7 +345,19 @@ class DistributedFilter:
 
     def nees(self, X_true, block=slice(0, 9)):
         e = self.error(X_true)[block]
-        return float(e @ np.linalg.solve(self.P[block, block], e))
+        return float(e @ np.linalg.solve(self.cov[block, block], e))
+
+    def _att_cov_world(self):
+        """3x3 covariance of the world-frame attitude error phi, R = Exp(phi) R_hat."""
+        raise NotImplementedError
+
+    def yaw_error_std(self, R_true):
+        """(signed world-frame yaw error [rad], the filter's own 1-sigma for it [rad]).
+
+        Both use phi = Log(R R_hat^T), so the two filters are compared in the same coordinates.
+        """
+        phi = lie.so3_log(R_true @ self.X[:3, :3].T)
+        return float(phi[2]), float(np.sqrt(self._att_cov_world()[2, 2]))
 
     def state_vector20(self, last_rpm=None):
         from scipy.spatial.transform import Rotation

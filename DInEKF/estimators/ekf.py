@@ -51,7 +51,18 @@ class DEKF(DistributedFilter):
         Hj[:, 6:9] = Ri.T
         return y, Hi, Hj
 
+    def _att_cov_world(self):
+        R = self.X[:3, :3]                              # R = R_hat Exp(d_theta) = Exp(R_hat d_theta) R_hat
+        return R @ self.cov[0:3, 0:3] @ R.T
+
     def _transport_matrix(self, t_s, t_k):
         """Product of the stored F_k between t_s and t_k (evaluated about the OLD estimates)."""
         b = self.buffer
         return b.transition_product(b.index_of(t_s), b.index_of(t_k))
+
+    def _transport_fn(self, k0, t_s):
+        # products of the stored F_k are taken now, while every F between t_s and the
+        # latest entry is still in the buffer (a lazy correction may run after t_s ages out)
+        b = self.buffer
+        mats = b.cumulative_transitions(k0)
+        return lambda t_k: mats[b._tick(t_k)]

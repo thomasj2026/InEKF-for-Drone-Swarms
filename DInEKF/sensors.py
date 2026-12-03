@@ -75,7 +75,7 @@ class Accelerometer:
         return self.noise_density / np.sqrt(dt)     # Generate standard deviation for noise
 
     def covariance(self, dt):
-        return np.diag(self.std(dt) ** 2)       # Covariance 
+        return np.diag(self.std(dt) ** 2)       # Covariance
 
     def true_value(self, R, acc_world):
         return R.T @ (np.asarray(acc_world, float) - self.gravity)      # Ground truth accel
