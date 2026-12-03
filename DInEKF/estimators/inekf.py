@@ -26,5 +26,8 @@ class DInEKF(DistributedFilter):
     def _relative_model(self, Xi, Xj):
         return lie.relative_model(Xi, Xj)
 
+    def _att_cov_world(self):
+        return self.cov[0:3, 0:3]                         # the right-invariant phi is already world-frame
+
     def _transport_matrix(self, t_s, t_k):
         return lie.Phi(t_k - t_s, self.g)

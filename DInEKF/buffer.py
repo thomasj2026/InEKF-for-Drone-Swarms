@@ -157,6 +157,21 @@ class HistoryBuffer:
         return [ev for e in self._entries if t_start + 1e-12 < e.t <= t_end + 1e-12
                 for ev in e.events]
 
+    def cumulative_transitions(self, k_from):
+        """{tick: F_k ... F_{k_from+1}} for every stored entry after k_from (DEKF S4).
+
+        Computed when a correction is created: a lazily applied correction may run after
+        the entry at k_from has left the horizon, when the stored F are no longer available.
+        """
+        out, M = {}, None
+        for k in range(k_from + 1, len(self._entries)):
+            e = self._entries[k]
+            if e.F is None:
+                raise ValueError(f"no stored F at entry {k}")
+            M = e.F if M is None else e.F @ M
+            out[self._tick(e.t)] = M
+        return out
+
     def transition_product(self, k_from, k_to=None):
         """Product F_{k_to} ... F_{k_from+1} of stored transitions (k_to defaults to latest)."""
         n = len(self._entries) if k_to is None else k_to + 1
@@ -167,7 +182,7 @@ class HistoryBuffer:
                 raise ValueError(f"no stored F at entry {k}")
             M = F if M is None else F @ M
         if M is None:
-            dim = self._entries[k_from].P_prior.shape[0]
+            dim = self._entries[k_from].P_prior.shape[-1]
             M = np.eye(dim)
         return M
 
