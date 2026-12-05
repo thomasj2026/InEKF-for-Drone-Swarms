@@ -1,6 +1,12 @@
 """
 Delayed, lossy broadcast channel for neighbour estimates (X_hat_j, P_j): each message copy is
-dropped with probability p_drop or delivered after delay + jitter * U[0, 1), optionally in FIFO order.
+dropped with probability p_drop or delivered after delay + jitter * (U[0, 1) - 1/2), optionally in FIFO order:
+the latency is uniform on [delay - jitter/2, delay + jitter/2), so its mean is `delay` whatever the jitter
+(requires jitter <= 2 * delay).
+With latency="lognormal" the latency is instead delay * exp(sigma * Z - sigma^2 / 2), Z ~ N(0, 1): mean `delay`,
+right-skewed with a heavy tail (most messages early, a few very late, as on a congested or retransmitting radio link),
+and unbounded, so some messages can outlive the receivers' history buffer. sigma = 0 gives a constant delay. Z is
+the normal quantile of the same uniform draw the jitter uses, so realizations stay matched across sigma.
 Random draws happen in a fixed order per copy, so for one seed the dropped set and jitter are identical
 across settings (matched Monte Carlo realizations). Payloads are copied on send; clocks are assumed synchronized.
 """
@@ -8,12 +14,39 @@ across settings (matched Monte Carlo realizations). Payloads are copied on send;
 from dataclasses import dataclass, field
 import heapq
 import itertools
+from statistics import NormalDist
 
 import numpy as np
 
 # Undirected communication edges for the 4-drone diamond (0-indexed cycle
 # 0-1-2-3-0; drone 0 is the GPS anchor). Matches sensors.CYCLE_PAIRS.
 CYCLE_EDGES = [(0, 1), (1, 2), (2, 3), (3, 0)]
+
+# Communication (and relative-sensing) graphs over the same 4-drone diamond, drone 0 = GPS anchor. In the diamond
+# 0-1, 1-2, 2-3 and 3-0 are the 0.71 m sides and 0-2, 1-3 the 1 m diagonals, all within sensor range.
+TOPOLOGIES = {
+    "chain": [(0, 1), (1, 2), (2, 3)],                          # path: drone 3 is three hops from the anchor
+    "ring": CYCLE_EDGES,                                        # the default: two paths to every follower
+    "star": [(0, 1), (0, 2), (0, 3)],                           # every follower talks to the anchor only
+    "complete": [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
+}
+
+
+def directed_pairs(edges):
+    """Ordered (observer, target) sensing pairs for an undirected edge list: both drones measure each other."""
+    return [p for i, j in edges for p in ((i, j), (j, i))]
+
+
+def hops_from(edges, n, root=0):
+    """Hop distance of every node from `root` (breadth-first)."""
+    nbrs = {i: [b for a, b in edges if a == i] + [a for a, b in edges if b == i] for i in range(n)}
+    hops, queue = {root: 0}, [root]
+    for i in queue:                                             # the list grows while it is walked: BFS order
+        for j in nbrs[i]:
+            if j not in hops:
+                hops[j] = hops[i] + 1
+                queue.append(j)
+    return [hops.get(i) for i in range(n)]
 
 _EPS = 1e-9
 
@@ -61,17 +94,26 @@ def radius_edges(positions, radius):
 class Network:
 
     def __init__(self, num_drones, edges=CYCLE_EDGES, rate=10.0, delay=0.0,
-                 jitter=0.0, p_drop=0.0, fifo=False, seed=None):
+                 jitter=0.0, p_drop=0.0, fifo=False, seed=None, latency="uniform", latency_sigma=0.0):
         if rate <= 0:
             raise ValueError("rate must be > 0")
         if delay < 0 or jitter < 0 or not 0.0 <= p_drop <= 1.0:
             raise ValueError("need delay >= 0, jitter >= 0, 0 <= p_drop <= 1")
+        if jitter > 2.0 * delay + _EPS:
+            raise ValueError("jitter is symmetric about the delay: need jitter <= 2 * delay")
+        if latency not in ("uniform", "lognormal"):
+            raise ValueError(f"unknown latency model {latency!r}")
+        if latency == "lognormal" and (jitter > 0 or latency_sigma < 0):
+            raise ValueError("lognormal latency: set latency_sigma >= 0 and leave jitter at 0")
+        self.latency = latency
+        self.latency_sigma = float(latency_sigma)
         self.num_drones = int(num_drones)
         self.period = 1.0 / float(rate)
         self.delay = float(delay)
         self.jitter = float(jitter)
         self.p_drop = float(p_drop)
         self.fifo = bool(fifo)
+        self.outage = None                       # (t0, t1): every message sent in [t0, t1) is lost
         self.rng = np.random.default_rng(seed)
         self.set_edges(edges)
         self.reset()
@@ -113,10 +155,16 @@ class Network:
         for receiver in self._nbrs[sender]:
             u_drop, u_jit = self.rng.random(2)   # always drawn: matched realizations
             self.stats.sent += 1
-            if u_drop < self.p_drop:
+            blackout = self.outage is not None and self.outage[0] <= t < self.outage[1]
+            if u_drop < self.p_drop or blackout:          # draws above are kept: matched realizations
                 self.stats.dropped += 1
                 continue
-            t_arr = t + self.delay + self.jitter * u_jit
+            if self.latency == "lognormal":
+                z = NormalDist().inv_cdf(min(max(u_jit, 1e-12), 1 - 1e-12))
+                s = self.latency_sigma
+                t_arr = t + self.delay * np.exp(s * z - 0.5 * s * s)
+            else:
+                t_arr = t + self.delay + self.jitter * (u_jit - 0.5)
             link = (sender, receiver)
             if self.fifo:
                 t_arr = max(t_arr, self._last_arrival.get(link, -np.inf))
