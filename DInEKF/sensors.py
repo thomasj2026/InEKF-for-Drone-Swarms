@@ -1,7 +1,9 @@
 """
 Simulated sensors that turn gym-pybullet-drones ground truth into noisy measurements:
-a zero-bias IMU, an anchor GPS with fixed delay, and a body-frame range-bearing sensor.
-Noise is white Gaussian; IMU noise is a continuous-time density (per-sample std = density / sqrt(dt)).
+a zero-bias IMU, an anchor GPS with fixed delay (or a motion-capture pose sensor, e.g. Vicon, that also
+measures attitude), and a body-frame range-bearing sensor.
+Noise is white Gaussian (the GPS can add a slowly drifting Gauss-Markov error); IMU noise is a continuous-time
+density (per-sample std = density / sqrt(dt)).
 PyBullet conventions: (x, y, z, w) body-to-world quaternions, world-frame linear and angular velocity.
 """
 
@@ -10,7 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from lie import so3_log
+from lie import so3_exp, so3_log
 
 GRAVITY = np.array([0.0, 0.0, -9.8])  # world frame, matches BaseAviary.G
 
@@ -144,39 +146,64 @@ class GPSMeasurement:
     t: float           # sample time t_k (when the position was observed)
     t_arrival: float   # delivery time t_k + tau_GPS
     pos: np.ndarray    # z = p(t_k) + n, world frame, m
+    R: np.ndarray = None   # pose sensor only: R_z = Exp(n_R) R(t_k), body-to-world, n_R world-frame
+
+    def data(self):
+        """What the filter fuses: position (3,) or position + flattened attitude (12,)."""
+        return np.asarray(self.pos, float) if self.R is None else np.concatenate([self.pos, np.ravel(self.R)])
 
 
 class GPS:
+    """Absolute position fixes: white noise (noise_std) plus an optional first-order Gauss-Markov error
+    (gm_std, gm_tau) that drifts slowly, like the multipath / atmospheric error of a standalone GNSS receiver.
+    The filter is given the total variance as if the error were white, as a GNSS-aided filter usually is."""
 
-    def __init__(self, rate, noise_std, delay=0.0, dropout_prob=0.0, seed=None):
+    def __init__(self, rate, noise_std, delay=0.0, dropout_prob=0.0, seed=None, gm_std=0.0, gm_tau=60.0):
         self.period = 1.0 / float(rate)
         self.noise_std = np.broadcast_to(np.asarray(noise_std, float), (3,)).copy()
+        self.gm_std = np.broadcast_to(np.asarray(gm_std, float), (3,)).copy()
+        self.gm_tau = float(gm_tau)
         self.delay = float(delay)
         self.dropout_prob = float(dropout_prob)
         self.rng = np.random.default_rng(seed)
+        # separate stream, so gm_std = 0 leaves the white-noise draws (and every earlier result) unchanged
+        self._gm_rng = np.random.default_rng(None if seed is None else [int(seed), 1])
         self.reset()
 
     def reset(self):
         """Clear pending fixes and restart the sampling clock."""
         self._next_sample_t = None
         self._pending = []
+        self._gm, self._gm_t = None, None
 
     def covariance(self):
-        """3x3 measurement-noise covariance R."""
-        return np.diag(self.noise_std ** 2)
+        """3x3 measurement-noise covariance R (white + Gauss-Markov variance)."""
+        return np.diag(self.noise_std ** 2 + self.gm_std ** 2)
+
+    def _gm_error(self, t):
+        """Gauss-Markov error at t: b_k = a b_(k-1) + sqrt(1 - a^2) gm_std w, a = exp(-dt / gm_tau)."""
+        if not self.gm_std.any():
+            return 0.0
+        if self._gm is None:
+            self._gm = self._gm_rng.normal(0.0, self.gm_std)           # start in steady state
+        else:
+            a = np.exp(-(t - self._gm_t) / self.gm_tau)
+            self._gm = a * self._gm + np.sqrt(1.0 - a * a) * self._gm_rng.normal(0.0, self.gm_std)
+        self._gm_t = t
+        return self._gm
 
     def true_value(self, pos_world):
         return np.asarray(pos_world, float).copy()
 
-    def sample(self, pos_world, t):
-        """Draw one noisy fix at time t (ignores rate, delay and dropout)."""
+    def sample(self, pos_world, t, R_world=None):
+        """Draw one noisy fix at time t (ignores rate, delay and dropout); GPS ignores the attitude."""
         return GPSMeasurement(
             t=t,
             t_arrival=t + self.delay,
-            pos=self.true_value(pos_world) + self.rng.normal(0.0, self.noise_std),
+            pos=self.true_value(pos_world) + self.rng.normal(0.0, self.noise_std) + self._gm_error(t),
         )
 
-    def step(self, pos_world, t):
+    def step(self, pos_world, t, R_world=None):
         """Advance the sensor to time t; return fixes delivered by time t."""
         eps = 1e-9
         if self._next_sample_t is None:
@@ -184,7 +211,7 @@ class GPS:
         if t + eps >= self._next_sample_t:
             while self._next_sample_t <= t + eps:
                 self._next_sample_t += self.period
-            fix = self.sample(pos_world, t)
+            fix = self.sample(pos_world, t, R_world)
             if self.rng.random() >= self.dropout_prob:
                 self._pending.append(fix)
 
@@ -194,7 +221,31 @@ class GPS:
 
     def step_from_state(self, state, t):
         """`step` for a gym-pybullet-drones 20-element state vector."""
-        return self.step(np.asarray(state, float)[0:3], t)
+        state = np.asarray(state, float)
+        return self.step(state[0:3], t, quat_to_rot(state[3:7]))
+
+
+class PoseSensor(GPS):
+    """Motion-capture pose (e.g. Vicon): world-frame position and body-to-world attitude, with isotropic
+    world-frame attitude noise R_z = Exp(n_R) R, n_R ~ N(0, att_std^2 I). Gives the anchor an absolute heading."""
+
+    def __init__(self, rate, pos_std, att_std, delay=0.0, dropout_prob=0.0, seed=None):
+        super().__init__(rate, pos_std, delay=delay, dropout_prob=dropout_prob, seed=seed)
+        self.att_std = float(att_std)
+
+    def covariance(self):
+        """6x6 noise covariance: position block, then attitude block (rad^2)."""
+        Rm = np.zeros((6, 6))
+        Rm[:3, :3] = np.diag(self.noise_std ** 2)
+        Rm[3:, 3:] = np.eye(3) * self.att_std ** 2
+        return Rm
+
+    def sample(self, pos_world, t, R_world=None):
+        if R_world is None:
+            raise ValueError("PoseSensor needs the true attitude")
+        fix = super().sample(pos_world, t)
+        fix.R = so3_exp(self.rng.normal(0.0, self.att_std, 3)) @ np.asarray(R_world, float)
+        return fix
 
 MIN_RANGE = 1e-6  # m; below this the bearing (and covariance) is undefined
 

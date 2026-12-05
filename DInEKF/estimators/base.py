@@ -86,7 +86,10 @@ class DistributedFilter:
         self._gate_thr = float(chi2.ppf(self.gate_prob, 3)) if self.gate_prob else None
         self.stats = {"msgs": 0, "fused": 0, "dropped_stale": 0, "dropped_nomeas": 0,
                       "gps": 0, "replay_steps": 0, "delayed": 0, "delay_cpu_s": 0.0,
-                      "gated_gps": 0, "gated_neighbour": 0}
+                      "gated_gps": 0, "gated_neighbour": 0, "oosm_replays": 0,
+                      # per delayed message handled by S3/S4: CPU seconds and IMU steps re-propagated
+                      "delay_cpu_samples": [], "delay_step_samples": []}
+        self._s4_latest = -np.inf                     # newest t_s whose S4 correction has been transported
 
     # -- Geometry --
     def _transition(self, X, gyro, accel, dt):
@@ -172,9 +175,24 @@ class DistributedFilter:
         self.stats[f"gated_{kind}"] += 1
         return None if self.gate_mode == "reject" else d2 / self._gate_thr
 
-    def _gps_update(self, X, P, pos):
+    def _att_residual(self, X, R_meas):
+        """Attitude innovation in this filter's own rotation-error coordinates (H = [I, 0, 0])."""
+        raise NotImplementedError
+
+    def _anchor_model(self, X, data):
+        """Innovation and Jacobian of an anchor fix: position (3,) or position + attitude (12,, pose sensor)."""
+        data = np.asarray(data, float)
         y_hat, H = self._gps_model(X)
-        r = np.asarray(pos) - y_hat
+        r = data[:3] - y_hat
+        if data.size == 12:
+            Ha = np.zeros((3, 9))
+            Ha[:, 0:3] = np.eye(3)
+            r = np.concatenate([r, self._att_residual(X, data[3:].reshape(3, 3))])
+            H = np.vstack([H, Ha])
+        return r, H
+
+    def _gps_update(self, X, P, data):
+        r, H = self._anchor_model(X, data)
         scale = self._gate(r, H @ _total(P) @ H.T + self.gps_cov, "gps")
         if scale is None:
             return X, P
@@ -262,7 +280,8 @@ class DistributedFilter:
         if self.gps_cov is None:
             return
         self.stats["gps"] += 1
-        ev = Event("gps", fix.t, np.asarray(fix.pos, float), t_received=t_now)
+        ev = Event("gps", fix.t, fix.data() if hasattr(fix, "data") else np.asarray(fix.pos, float),
+                   t_received=t_now)
         if abs(fix.t - t_now) <= 0.5 * self.dt:
             self.X, self.P = self._gps_update(self.X, self.P, ev.data)
             self.buffer.record_update(ev, self.X, self.P)
@@ -308,12 +327,23 @@ class DistributedFilter:
             return
         ev = Event("neighbour", msg.t_send, (msg, z), t_received=t_now)
 
+        steps0 = self.stats["replay_steps"]
         t0 = time.perf_counter()
         if self.strategy == "replay":                         # S3
             out = self.buffer.insert_and_replay(ev, self._replay_propagate, self._apply_event)
+        elif ev.t_meas < self._s4_latest - 1e-9:              # S4, out-of-sequence: replay instead
+            # transporting a correction older than one already transported would subtract the newer
+            # covariance reduction twice (P loses definiteness), so out-of-order messages are replayed
+            out = self.buffer.insert_and_replay(ev, self._replay_propagate, self._apply_event)
+            self.stats["oosm_replays"] += 1
         else:                                                 # S4
             out = self._transport(ev)
-        self.stats["delay_cpu_s"] += time.perf_counter() - t0
+            if out is not None:
+                self._s4_latest = ev.t_meas
+        cpu = time.perf_counter() - t0
+        self.stats["delay_cpu_s"] += cpu
+        self.stats["delay_cpu_samples"].append(cpu)
+        self.stats["delay_step_samples"].append(self.stats["replay_steps"] - steps0)
         self.stats["delayed"] += 1
         if out is None:
             self.stats["dropped_stale"] += 1

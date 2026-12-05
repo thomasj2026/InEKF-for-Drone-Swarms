@@ -53,12 +53,13 @@ class CentralizedFilter:
         for i, d in enumerate(self.drones):
             self.X[i] = d._retract(self.X[i], delta[self._b(i)])
 
-    def update_gps(self, drone, pos):
+    def update_gps(self, drone, data):
+        """Anchor fix: position (3,) or position + flattened attitude (12,) from a pose sensor."""
         d = self.drones[drone]
-        y_hat, Hs = d._gps_model(self.X[drone])
-        H = np.zeros((3, 9 * self.n))
+        r, Hs = d._anchor_model(self.X[drone], data)
+        H = np.zeros((len(r), 9 * self.n))
         H[:, self._b(drone)] = Hs
-        self._update(H, np.asarray(pos, float) - y_hat, d.gps_cov, "gps")
+        self._update(H, r, d.gps_cov, "gps")
 
     def update_relative(self, meas):
         """Body-frame relative measurement z = R_i^T (p_j - p_i) taken by drone meas.i of drone meas.j."""

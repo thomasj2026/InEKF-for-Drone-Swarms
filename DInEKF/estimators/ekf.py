@@ -41,6 +41,10 @@ class DEKF(DistributedFilter):
         H[:, 6:9] = np.eye(3)
         return X[:3, 4].copy(), H
 
+    def _att_residual(self, X, R_meas):
+        return lie.so3_log(X[:3, :3].T @ R_meas)          # R = R_hat Exp(d_theta): body-frame d_theta
+                                                          # (isotropic noise, so the covariance is unchanged)
+
     def _relative_model(self, Xi, Xj):
         Ri, pi, pj = Xi[:3, :3], Xi[:3, 4], Xj[:3, 4]
         y = Ri.T @ (pj - pi)
