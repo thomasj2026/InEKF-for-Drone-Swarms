@@ -23,6 +23,9 @@ class DInEKF(DistributedFilter):
     def _gps_model(self, X):
         return lie.gps_model(X)
 
+    def _att_residual(self, X, R_meas):
+        return lie.so3_log(R_meas @ X[:3, :3].T)          # R = Exp(phi) R_hat: world-frame phi
+
     def _relative_model(self, Xi, Xj):
         return lie.relative_model(Xi, Xj)
 

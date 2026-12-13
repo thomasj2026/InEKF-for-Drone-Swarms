@@ -37,7 +37,8 @@ def test_cycle_topology_matches_sensor_pairs():
 
 @pytest.mark.parametrize("kwargs", [dict(edges=[(0, 0)]), dict(edges=[(0, 4)]),
                                     dict(rate=0.0), dict(delay=-0.1),
-                                    dict(jitter=-0.1), dict(p_drop=1.5)])
+                                    dict(jitter=-0.1), dict(delay=0.1, jitter=0.3),
+                                    dict(p_drop=1.5)])
 def test_invalid_configuration_raises(kwargs):
     with pytest.raises(ValueError):
         Network(4, **kwargs)
@@ -117,11 +118,12 @@ def test_matched_realizations_across_delay_levels():
 
 
 def test_jitter_bounds_and_fifo():
-    kw = dict(num_drones=4, edges=CYCLE_EDGES, rate=50.0, delay=0.05, jitter=0.2, seed=1)
+    kw = dict(num_drones=4, edges=CYCLE_EDGES, rate=50.0, delay=0.15, jitter=0.2, seed=1)
     net = Network(**kw)
     delivered = run(net, 5.0, 0.005)
     delays = np.array(net.stats.delays)
-    assert delays.min() >= 0.05 - 1e-12 and delays.max() < 0.25
+    assert delays.min() >= 0.05 - 1e-12 and delays.max() < 0.25       # symmetric about the 150 ms delay
+    assert delays.mean() == pytest.approx(0.15, abs=0.01)
     assert net.stats.out_of_order > 0          # jitter > period -> reordering
     arrivals = [m.t_arrival for _, m in delivered]
     assert arrivals == sorted(arrivals)        # deliver() pops in arrival order
@@ -176,3 +178,49 @@ def test_delayed_estimates_from_simulated_flight(flight):
                 assert np.linalg.norm(lie.right_error(m.X_hat, truth(m.sender, k))) > 0
             received += 1
     assert received > 0.6 * 8 * 10 * (flight.t[-1] - delay)
+
+
+def test_outage_drops_every_message_sent_inside_the_window():
+    """A blackout loses exactly the messages sent in [t0, t1); random draws stay matched with a clean run."""
+    clean = run(Network(NUM_DRONES, rate=10.0, delay=0.05, jitter=0.02, p_drop=0.2, seed=3), 3.0, 1 / 240)
+    net = Network(NUM_DRONES, rate=10.0, delay=0.05, jitter=0.02, p_drop=0.2, seed=3)
+    net.outage = (1.0, 2.0)
+    out = run(net, 3.0, 1 / 240)
+    assert out and all(not 1.0 <= m.t_send < 2.0 for _, m in out)
+    expect = [(t, m.sender, m.receiver, m.t_send) for t, m in clean if not 1.0 <= m.t_send < 2.0]
+    assert [(t, m.sender, m.receiver, m.t_send) for t, m in out] == expect
+
+
+
+def _lat(sigma, t_end=400.0):
+    """Latencies of messages sent at least 10 s before the end (all delivered), in send order."""
+    net = Network(NUM_DRONES, CYCLE_EDGES, rate=10.0, delay=0.2, latency="lognormal", latency_sigma=sigma, seed=3)
+    msgs = sorted((m for _, m in run(net, t_end, 0.01) if m.t_send < t_end - 10.0),
+                  key=lambda m: (m.t_send, m.sender, m.receiver))
+    return np.array([m.delay for m in msgs])
+
+
+def test_lognormal_latency_mean_tail_and_matched_draws():
+    np.testing.assert_allclose(_lat(0.0), 0.2, atol=1e-9)         # sigma = 0: constant delay
+    lat = _lat(1.0)
+    assert abs(lat.mean() - 0.2) < 0.02                            # mean stays at the nominal delay
+    assert np.median(lat) < 0.15 and lat.max() > 0.8               # skewed: most early, a tail past 0.8 s
+    # matched realizations: every message uses the same normal draw z whatever sigma
+    z = lambda lat, s: (np.log(lat / 0.2) + 0.5 * s * s) / s       # noqa: E731
+    a, b = _lat(0.5, 60.0), _lat(1.0, 60.0)
+    np.testing.assert_allclose(z(a, 0.5), z(b, 1.0), atol=1e-6)
+
+
+def test_lognormal_rejects_jitter():
+    with pytest.raises(ValueError):
+        Network(NUM_DRONES, CYCLE_EDGES, delay=0.2, jitter=0.1, latency="lognormal", latency_sigma=0.5)
+
+
+def test_topologies_edges_hops_and_pairs():
+    from comms import TOPOLOGIES, directed_pairs, hops_from
+    assert {k: len(e) for k, e in TOPOLOGIES.items()} == {"chain": 3, "ring": 4, "star": 3, "complete": 6}
+    assert hops_from(TOPOLOGIES["chain"], 4) == [0, 1, 2, 3]
+    assert hops_from(TOPOLOGIES["ring"], 4) == [0, 1, 2, 1]
+    assert hops_from(TOPOLOGIES["star"], 4) == [0, 1, 1, 1]
+    assert hops_from(TOPOLOGIES["complete"], 4) == [0, 1, 1, 1]
+    assert directed_pairs(TOPOLOGIES["ring"]) == sensors.CYCLE_PAIRS      # the ring default is unchanged

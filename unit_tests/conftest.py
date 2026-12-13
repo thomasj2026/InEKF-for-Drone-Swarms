@@ -1,4 +1,4 @@
-"""Shared fixtures: puts DInEKF/ on the path and records one PyBullet flight.
+"""Shared fixtures: puts DInEKF/ and DInEKF/experiments/ on the path and records one PyBullet flight.
 
 The flight is a 4-drone diamond (drone 0 = GPS anchor) where every drone flies
 a small circle with the stock DSLPIDControl controller, so the recorded ground
@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "DInEKF"))
+sys.path[:0] = [os.path.join(ROOT, "DInEKF"), os.path.join(ROOT, "DInEKF", "experiments")]
 
 NUM_DRONES = 4
 CTRL_FREQ = 48
