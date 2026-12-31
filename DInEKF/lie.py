@@ -1,9 +1,4 @@
-"""
-Lie-group utilities for SO(3) and SE_2(3) (X = [[R, v, p], [0, 1, 0], [0, 0, 1]], tangent order
-[phi; nu; rho]) plus right-invariant InEKF helpers. The error is e = Log(X X_hat^{-1}) so X = Exp(e) X_hat,
-residuals linearize as z ~ H e, and corrections are applied on the left: X_hat+ = Exp(K z) X_hat.
-For the discrete IMU step (R at the start of the interval) e+ = Phi(dt) e holds exactly; rotations only, no quaternions.
-"""
+# SO(3) / SE_2(3) utilities and right-invariant InEKF helpers (models, Jacobians, Phi).
 
 import numpy as np
 

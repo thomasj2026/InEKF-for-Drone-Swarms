@@ -1,36 +1,4 @@
-"""Closed-loop formation flight: the distributed filters' estimates drive the controllers in PyBullet.
-
-The open-loop experiments (pybullet_experiment.py) fly the diamond on ground truth and replay that flight for every
-filter, so they isolate estimation. Here every run flies its own flight and the estimates are fed back:
-
-    control='truth'         every drone tracks its own reference p_i*(t) on its true state (the open-loop setup,
-                            run live; the estimation-free baseline for formation error)
-    control='absolute'      every drone tracks p_i*(t) on its own estimate (R_hat, v_hat, p_hat)
-    control='displacement'  the anchor (drone 0, GPS) tracks p_0*(t) on its estimate; each follower holds the desired
-                            displacements d_ij*(t) = p_j*(t) - p_i*(t) to its ring neighbours, measured with its own
-                            relative sensor and rotated into the world frame by its estimated attitude:
-                                target_i = p_hat_i + mean_j (R_hat_i z_ij - d_ij*),   z_ij = R_i^T (p_j - p_i) + noise
-                            so the position the controller sees cancels and a yaw error rotates the formation command
-
-d_ij* follows the formation heading psi(t), a plan shared by all drones. The anchor has the only absolute fix; the
-followers are pulled into place through the ring. In the estimate-driven modes DSLPIDControl receives the estimated
-state, and the yaw set-point is psi(t) for every drone. Two details keep the loop from flying on artefacts of the
-controller rather than of the estimator:
-  - DSLPIDControl differentiates successive attitudes for its rate term, so on an estimate every filter correction
-    would look like a rotation; the difference it sees is made the gyro-measured rotation, as a rate loop would use.
-  - DSLPIDControl has no tilt limit; the position set-point is kept within `max_step` of the estimated position (a
-    carrot limit), which bounds the commanded acceleration while the filters converge from their initial errors.
-Before the filters start, a `warmup` of ground-truth control lets take-off transients settle (as in the open-loop
-runs); the reference keeps running through it. `handover` > 0 keeps ground-truth control for that long after the
-filters start. A run ends as crashed when a drone drops below CRASH_Z or strays CRASH_TRACK_M from its reference.
-
-    python DInEKF/experiments/closed_loop_experiment.py --sweep closed_smoke
-    python DInEKF/experiments/closed_loop_experiment.py --sweep closed_loop --seeds 10
-    python DInEKF/experiments/closed_loop_experiment.py --sweep closed_single --seeds 1 --set control=displacement delay=0.2
-
-Results go to results/closed_loop/<sweep>.npz (same layout as the open-loop files, plus form_err and track_err) and
-a figure to results/closed_loop/figures/.
-"""
+# Closed-loop formation flight: the filters' estimates drive the PyBullet controllers.
 
 import os
 
@@ -168,9 +136,7 @@ def simulate_closed_loop(cfg: ClosedLoopConfig, gui=False):
                 state = obs[i]
                 if estimated:
                     state = swarm.filters[i].state_vector20(action[i])
-                    # DSLPIDControl differentiates successive attitudes for its rate (D) term; on an estimate,
-                    # every filter correction would look like a rotation. Make that difference the gyro-measured
-                    # rotation instead, as a flight controller's rate loop uses the gyro.
+                    # feed the controller the gyro-measured rotation, so filter corrections don't look like rotations
                     R_hat = swarm.filters[i].X[:3, :3]
                     ctrls[i].last_rpy = Rotation.from_matrix(R_hat @ lie.so3_exp(-gyro[i] * dt)).as_euler("xyz")
                 action[i], _, _ = ctrls[i].computeControlFromState(
@@ -212,9 +178,9 @@ SWEEPS = {
     "closed_single": [{}],
     # pipeline check
     "closed_smoke": px.grid(control=["truth", "absolute", "displacement"], filter=FILTERS, delay=[0.2], T=[5.0]),
-    # does the estimator matter for the formation? truth-controlled baseline (filter and strategy do not affect
-    # the flight) + both estimate-driven modes x filter x strategy x delay x initial follower yaw error
-    # (filters start unconverged: 0.3 m / 5 deg follower errors, plus the yaw offset; control is on them at once)
+    # truth baseline + estimate-driven control; closed_reduced: 200 ms, Ignore vs Transport
+    "closed_reduced": px.grid(control=["truth"], delay=[0.2])
+    + px.grid(control=["absolute", "displacement"], filter=FILTERS, strategy=["ignore", "transport"], delay=[0.2]),
     "closed_loop": px.grid(control=["truth"], delay=[0.0, 0.2, 0.5], init_yaw_deg=[0.0, 90.0])
     + px.grid(control=["absolute", "displacement"], filter=FILTERS, strategy=["ignore", "replay", "transport"],
               delay=[0.0, 0.2, 0.5], init_yaw_deg=[0.0, 90.0]),
@@ -223,8 +189,7 @@ SWEEPS = {
 
 # -- summary --
 def formation_metrics(result, t_from):
-    """Per (config, seed): formation RMSE over all drones (m), follower estimation RMSE (m), anchor tracking
-    RMSE (m) over t > t_from; NaN for crashed or failed runs."""
+    """Per (config, seed): formation, follower estimation and anchor tracking RMSE; NaN if crashed."""
     late = result["t"] > t_from
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -255,8 +220,7 @@ def summarize(configs, result, T, log=print):
 
 # -- figure --
 def plot(path, out_dir):
-    """Formation RMSE (top) and crash rate (bottom) against delay: one column per initial yaw error,
-    colour = filter, line style = strategy (dash-dot = absolute control)."""
+    """Formation RMSE and crash rate against delay, one column per initial yaw error."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -322,7 +286,7 @@ def plot(path, out_dir):
 
 # -- CLI --
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description="Closed-loop formation flight driven by the filters' estimates.", formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sweep", choices=sorted(SWEEPS), default="closed_smoke")
     ap.add_argument("--seeds", type=int, default=4, help="Monte Carlo seeds per configuration")
     ap.add_argument("--seed0", type=int, default=0)

@@ -1,4 +1,4 @@
-"""Tests for transport_equivalence.py: transport against replay on cloned filter state, packet by packet."""
+# Tests for transport_equivalence.py: transport against replay on cloned filter state, packet by packet.
 
 import numpy as np
 

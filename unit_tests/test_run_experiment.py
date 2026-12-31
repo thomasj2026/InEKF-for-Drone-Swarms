@@ -1,4 +1,4 @@
-"""Tests for pybullet_experiment.py: sweep grids, PyBullet recording, parallel runner and results files."""
+# Tests for pybullet_experiment.py: sweep grids, PyBullet recording, parallel runner and results files.
 
 import numpy as np
 

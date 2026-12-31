@@ -1,10 +1,4 @@
-"""Check sensors.py + lie.py against real gym-pybullet-drones ground truth.
-
-These guard the interface between our code and the simulator: state-vector
-layout, quaternion convention, gravity sign, and that noise-free sensors
-driven by PyBullet reproduce the truth through our propagation/measurement
-models.
-"""
+# sensors.py + lie.py against PyBullet truth: state layout, quaternions, gravity, noise-free models.
 
 import numpy as np
 import pybullet as pb

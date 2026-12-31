@@ -1,9 +1,4 @@
-"""End-to-end: DInEKF / DEKF on the recorded PyBullet flight (same loop as synthetic.py).
-
-Checks that the whole stack (sensors -> comms -> estimators) runs on
-gym-pybullet-drones ground truth and keeps every drone's estimate close to
-the truth, with and without a 100 ms communication delay.
-"""
+# End-to-end: DInEKF / DEKF on the recorded PyBullet flight, with and without delay.
 
 import numpy as np
 import pytest
@@ -60,8 +55,7 @@ def run_pybullet(flight, cls, strategy="replay", delay=0.0, seed=0):
 def test_filters_track_pybullet_truth(flight, cls, strategy, delay):
     err, filters = run_pybullet(flight, cls, strategy, delay)
     assert np.all(np.isfinite(err))
-    # smoke-level bound (observed 5-23 cm over the last second); accuracy comparisons
-    # belong in the Monte Carlo experiments, not here
+    # smoke-level bound; accuracy is measured in the Monte Carlo experiments
     assert err[-len(err) // 4:].max() < 0.3, err[-1]
     for f in filters:
         assert np.all(np.linalg.eigvalsh(f.P) > 0)

@@ -1,8 +1,4 @@
-"""
-Right-invariant EKF on SE_2(3) (DInEKF): error X = Exp(e) X_hat with corrections applied on the left.
-Its transition Phi(dt) is closed-form and independent of the estimate, so S4 transport needs no stored matrices;
-Jacobians come from lie.py (relative H_i = R_hat_i^T [ [p_hat_j]x, 0, -I ], GPS H = [ -[p_hat]x, 0, I ]).
-"""
+# Right-invariant EKF on SE_2(3) (DInEKF); closed-form, estimate-independent Phi for S4.
 
 import lie
 from .base import DistributedFilter

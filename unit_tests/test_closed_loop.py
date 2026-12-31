@@ -1,4 +1,4 @@
-"""Tests for closed_loop_experiment.py: displacement set-points, config checks, closed-loop flights and the runner."""
+# Tests for closed_loop_experiment.py: displacement set-points, config checks, closed-loop flights and the runner.
 
 import numpy as np
 import pytest

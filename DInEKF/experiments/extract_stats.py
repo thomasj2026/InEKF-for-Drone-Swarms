@@ -1,18 +1,4 @@
-"""Statistics extracted from the existing project sweeps (no new simulation).
-
-    python DInEKF/experiments/extract_stats.py
-
-convergence.csv  follower settling times per config of project_init, project_init_figure8 and project_stress: when the
-                 2 s moving-median attitude error drops below 10 deg (position: 0.5 m) and stays there. Pooled over
-                 seeds and followers; runs that diverged are counted separately, never as settled.
-per_hop.csv      localization by hop distance from the GPS anchor (drone 0: anchor, drones 1 and 3: one hop, drone 2:
-                 two hops) per config of project_delay: position RMSE, attitude error and NEES over the second half
-                 of each run, median and interquartile range over the non-diverged seeds.
-topology.csv     project_topology: per graph (chain / ring / star / complete) and config, the graph's properties
-                 (edges, largest hop distance from the anchor, algebraic connectivity lambda_2), follower RMSE and
-                 NEES, the per-drone RMSE, communication load, CPU per delayed message and Transport's out-of-order
-                 fallback share.
-"""
+# Extract convergence, per-hop and topology statistics (CSV) from existing sweeps.
 
 import csv
 import os

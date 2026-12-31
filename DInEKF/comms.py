@@ -1,15 +1,4 @@
-"""
-Delayed, lossy broadcast channel for neighbour estimates (X_hat_j, P_j): each message copy is
-dropped with probability p_drop or delivered after delay + jitter * (U[0, 1) - 1/2), optionally in FIFO order:
-the latency is uniform on [delay - jitter/2, delay + jitter/2), so its mean is `delay` whatever the jitter
-(requires jitter <= 2 * delay).
-With latency="lognormal" the latency is instead delay * exp(sigma * Z - sigma^2 / 2), Z ~ N(0, 1): mean `delay`,
-right-skewed with a heavy tail (most messages early, a few very late, as on a congested or retransmitting radio link),
-and unbounded, so some messages can outlive the receivers' history buffer. sigma = 0 gives a constant delay. Z is
-the normal quantile of the same uniform draw the jitter uses, so realizations stay matched across sigma.
-Random draws happen in a fixed order per copy, so for one seed the dropped set and jitter are identical
-across settings (matched Monte Carlo realizations). Payloads are copied on send; clocks are assumed synchronized.
-"""
+# Delayed, lossy broadcast channel for neighbour estimates (uniform or lognormal latency, drops, FIFO).
 
 from dataclasses import dataclass, field
 import heapq
@@ -18,12 +7,10 @@ from statistics import NormalDist
 
 import numpy as np
 
-# Undirected communication edges for the 4-drone diamond (0-indexed cycle
-# 0-1-2-3-0; drone 0 is the GPS anchor). Matches sensors.CYCLE_PAIRS.
+# Ring graph 0-1-2-3-0 of the 4-drone diamond; drone 0 is the GPS anchor.
 CYCLE_EDGES = [(0, 1), (1, 2), (2, 3), (3, 0)]
 
-# Communication (and relative-sensing) graphs over the same 4-drone diamond, drone 0 = GPS anchor. In the diamond
-# 0-1, 1-2, 2-3 and 3-0 are the 0.71 m sides and 0-2, 1-3 the 1 m diagonals, all within sensor range.
+# Communication / sensing graphs on the diamond (sides 0.71 m, diagonals 1 m); drone 0 = anchor.
 TOPOLOGIES = {
     "chain": [(0, 1), (1, 2), (2, 3)],                          # path: drone 3 is three hops from the anchor
     "ring": CYCLE_EDGES,                                        # the default: two paths to every follower

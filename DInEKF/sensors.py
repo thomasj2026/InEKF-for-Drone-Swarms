@@ -1,11 +1,4 @@
-"""
-Simulated sensors that turn gym-pybullet-drones ground truth into noisy measurements:
-a zero-bias IMU, an anchor GPS with fixed delay (or a motion-capture pose sensor, e.g. Vicon, that also
-measures attitude), and a body-frame range-bearing sensor.
-Noise is white Gaussian (the GPS can add a slowly drifting Gauss-Markov error); IMU noise is a continuous-time
-density (per-sample std = density / sqrt(dt)).
-PyBullet conventions: (x, y, z, w) body-to-world quaternions, world-frame linear and angular velocity.
-"""
+# Simulated sensors on PyBullet truth: zero-bias IMU, anchor GPS or pose, range-bearing.
 
 from dataclasses import dataclass
 
@@ -154,9 +147,7 @@ class GPSMeasurement:
 
 
 class GPS:
-    """Absolute position fixes: white noise (noise_std) plus an optional first-order Gauss-Markov error
-    (gm_std, gm_tau) that drifts slowly, like the multipath / atmospheric error of a standalone GNSS receiver.
-    The filter is given the total variance as if the error were white, as a GNSS-aided filter usually is."""
+    """Position fixes: white noise plus optional Gauss-Markov drift; the filter assumes all of it is white."""
 
     def __init__(self, rate, noise_std, delay=0.0, dropout_prob=0.0, seed=None, gm_std=0.0, gm_tau=60.0):
         self.period = 1.0 / float(rate)
@@ -226,8 +217,7 @@ class GPS:
 
 
 class PoseSensor(GPS):
-    """Motion-capture pose (e.g. Vicon): world-frame position and body-to-world attitude, with isotropic
-    world-frame attitude noise R_z = Exp(n_R) R, n_R ~ N(0, att_std^2 I). Gives the anchor an absolute heading."""
+    """Motion-capture pose: position and attitude, with isotropic world-frame attitude noise."""
 
     def __init__(self, rate, pos_std, att_std, delay=0.0, dropout_prob=0.0, seed=None):
         super().__init__(rate, pos_std, delay=delay, dropout_prob=dropout_prob, seed=seed)
@@ -249,8 +239,7 @@ class PoseSensor(GPS):
 
 MIN_RANGE = 1e-6  # m; below this the bearing (and covariance) is undefined
 
-# Ordered (observer, target) pairs for the 4-drone diamond with the cycle
-# communication graph 0-1-2-3-0 (0-indexed; drone 0 is the GPS anchor).
+# (observer, target) pairs on the ring 0-1-2-3-0; drone 0 is the GPS anchor
 CYCLE_PAIRS = [(0, 1), (1, 0), (1, 2), (2, 1), (2, 3), (3, 2), (3, 0), (0, 3)]
 
 

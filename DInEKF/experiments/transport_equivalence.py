@@ -1,33 +1,4 @@
-"""Paired test of S4 transport against S3 replay, packet by packet, on identical filter state.
-
-    python DInEKF/experiments/transport_equivalence.py                     # both cases, both filters, synthetic truth
-    python DInEKF/experiments/transport_equivalence.py --seeds 5 --T 20 --truth pybullet
-    (figure-8 by default, like the project sweeps; --trajectory circle | helix to change it)
-
-For every delayed neighbour packet that reaches a filter:
-  1. the filter (state, covariance and history buffer) is cloned just before the packet is processed;
-  2. the original processes the packet with full replay (S3), the reference;
-  3. the clone processes the same packet with transport (S4);
-  4. both results are compared at the same current time t (state gap and covariance gap);
-  5. the CPU time of each method is recorded (cloning excluded).
-The run itself always continues with the replay result, so every packet is judged from the same exact history.
-
-Two cases:
-  propagation_only  nominal comms, constant delay. A message sent after t_s also arrives after t, so a follower's
-                    window (t_s, t] holds propagation only: transport should reproduce replay for the DInEKF's state
-                    (deterministic group-affine error propagation), up to the state-dependent process noise in P;
-  full              the same with delay jitter equal to the delay (latency tau/2 .. 3tau/2), so messages overtake
-                    each other and other neighbour fusions land inside the window (the anchor also has its GPS
-                    fixes there): transport is then an approximation and the gap is measured, not assumed.
-Each packet records the updates applied inside its window (n_gps GPS fixes, n_neighbour newer neighbour fusions),
-and the summary splits on them: "clean" (none), "gps_between" (GPS fixes only: what the anchor's transport normally
-crosses) and "newer_neighbour" (an out-of-sequence packet), so the regimes are separated exactly rather than by
-configuration alone. Transport is forced
-for every packet here, including out-of-sequence ones that the filter itself would replay instead.
-
-Results: results/transport_equivalence/packets.csv (one row per packet) and summary.csv (per case / filter / delay /
-window type: median and 95th-percentile gaps, CPU medians).
-"""
+# Paired test of S4 transport vs S3 replay, packet by packet, from identical filter state.
 
 import argparse
 import copy
@@ -51,9 +22,7 @@ DELAYS = [0.05, 0.1, 0.2, 0.3, 0.5]
 
 
 def psd_check(P):
-    """(smallest eigenvalue / largest eigenvalue of the total, relative asymmetry): < 0 means positive
-    semi-definiteness is lost. A split-CI stack [P_total, P_ind] is checked in all three layers: the total, the
-    independent part and the dependent part P_total - P_ind, each of which must be PSD."""
+    """(min/max eigenvalue ratio, relative asymmetry) of P and, for split CI, each layer; < 0 = not PSD."""
     P = np.asarray(P)
     layers = [P[0], P[1], P[0] - P[1]] if P.ndim == 3 else [P]
     scale = np.linalg.eigvalsh(0.5 * (layers[0] + layers[0].T))[-1]
@@ -171,7 +140,7 @@ def write_csv(path, rows):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description="Paired S4 transport vs S3 replay test.", formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cases", nargs="*", default=list(CASES), choices=list(CASES))
     ap.add_argument("--filters", nargs="*", default=["inekf", "ekf"], choices=["inekf", "ekf"])
     ap.add_argument("--delays", nargs="*", type=float, default=DELAYS)

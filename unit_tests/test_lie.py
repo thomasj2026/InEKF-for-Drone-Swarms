@@ -1,4 +1,4 @@
-"""Pure-math checks of lie.py (no simulator)."""
+# Pure-math checks of lie.py (no simulator).
 
 import numpy as np
 import pytest

@@ -1,16 +1,4 @@
-"""Runtime of the delay strategies as the filter actually runs them, message by message, in one process.
-
-    python DInEKF/experiments/hybrid_runtime.py                       # PyBullet figure-8, 3 seeds, 30 s (about 20 min)
-
-Transport (S4) is the hybrid policy: an in-order delayed message is transported (one Phi product), an out-of-order
-one (older than a correction already transported) falls back to replay. Each delayed message is logged with the path
-it took (transport / fallback replay / replay), the CPU time of its delay handling, the IMU steps re-propagated and
-the positive semi-definiteness of the covariance afterwards (smallest eigenvalue over the largest, every split-CI
-layer). Runs are sequential, so the CPU times are not inflated by parallel workers.
-
-Network latency (200 ms mean): constant, log-normal sigma 0.5 and 1.0, and uniform +-200 ms jitter.
-Results: results/hybrid_runtime/messages.csv (one row per delayed message) and summary.csv.
-"""
+# Per-message runtime of the delay strategies (transport, fallback replay, replay) in one process.
 
 import argparse
 import csv
@@ -96,7 +84,7 @@ def write_csv(path, rows):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description="Per-message runtime of the delay strategies.", formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--T", type=float, default=30.0)
     ap.add_argument("--latency", nargs="*", default=list(LATENCY), choices=list(LATENCY))

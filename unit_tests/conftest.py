@@ -1,10 +1,4 @@
-"""Shared fixtures: puts DInEKF/ and DInEKF/experiments/ on the path and records one PyBullet flight.
-
-The flight is a 4-drone diamond (drone 0 = GPS anchor) where every drone flies
-a small circle with the stock DSLPIDControl controller, so the recorded ground
-truth has non-trivial rotation, velocity and acceleration. It is recorded once
-per test session and shared by all integration tests.
-"""
+# Shared fixtures: path setup and one recorded 4-drone PyBullet flight per session.
 
 import os
 import sys

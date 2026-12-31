@@ -1,4 +1,4 @@
-"""Estimators: right-invariant EKF (DInEKF) and error-state EKF (DEKF), and a centralized baseline."""
+# Estimators: right-invariant EKF (DInEKF) and error-state EKF (DEKF), and a centralized baseline.
 from .base import DistributedFilter, STRATEGIES
 from .inekf import DInEKF
 from .ekf import DEKF
