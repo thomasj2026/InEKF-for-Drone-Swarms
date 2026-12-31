@@ -1,4 +1,4 @@
-"""Tests for comms.py: topology, delay/jitter/drop model, and use with PyBullet data."""
+# Tests for comms.py: topology, delay/jitter/drop model, and use with PyBullet data.
 
 import numpy as np
 import pytest

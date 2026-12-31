@@ -1,9 +1,4 @@
-"""
-Error-state (multiplicative) EKF baseline (DEKF) with the same nominal state and propagation as the DInEKF,
-so only the error definition differs: R = R_hat Exp(d_theta), v = v_hat + d_v, p = p_hat + d_p.
-F depends on R_hat and the measured specific force, the relative Jacobian on R_hat_i, p_hat_i and p_hat_j,
-and GPS is linear (H = [0, 0, I]); S4 uses the product of stored F_k, and the covariance reset Jacobian is neglected.
-"""
+# Error-state EKF baseline (DEKF): same state and propagation as the DInEKF, different error.
 
 import numpy as np
 
@@ -65,8 +60,7 @@ class DEKF(DistributedFilter):
         return b.transition_product(b.index_of(t_s), b.index_of(t_k))
 
     def _transport_fn(self, k0, t_s):
-        # products of the stored F_k are taken now, while every F between t_s and the
-        # latest entry is still in the buffer (a lazy correction may run after t_s ages out)
+        # take the F products now, before t_s leaves the buffer
         b = self.buffer
         mats = b.cumulative_transitions(k0)
         return lambda t_k: mats[b._tick(t_k)]

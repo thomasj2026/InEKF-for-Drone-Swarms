@@ -1,16 +1,4 @@
-"""Tests for buffer.py with a LINEAR Kalman filter (run: `pytest test_buffer_linear.py`).
-
-A 1-D constant-velocity model with position measurements, where the right
-answers are known exactly:
-
-  * S3 replay of a delayed measurement must equal processing it on time.
-  * S4 transport (Larsen) must equal replay when no other update occurs in the
-    delay window, including several delayed messages in a row. It differs
-    (slightly) when intermediate updates exist.
-
-The same properties on the nonlinear SE_2(3) filter with PyBullet data are in
-test_buffer.py.
-"""
+# buffer.py tests on a linear 1-D Kalman filter, where replay and transport are known exactly.
 
 import numpy as np
 

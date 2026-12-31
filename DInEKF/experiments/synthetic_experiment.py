@@ -1,9 +1,4 @@
-"""
-Fast synthetic harness without PyBullet: analytic diamond-formation truth (center on a circle with vertical
-oscillation, yaw along travel, small roll/pitch wobble) driving the same sensors, comms and filters.
-Use it for filter unit tests and quick Monte Carlo sweeps; pybullet_experiment.py runs the same loop on PyBullet truth
-by passing recorded states to `simulate(cfg, truth_at)`.
-"""
+# Fast synthetic harness: analytic diamond truth driving the same sensors, comms and filters.
 
 import time
 from dataclasses import dataclass, field
@@ -30,11 +25,7 @@ def _rot_xyz(a, b, c):
 
 
 class DiamondTrajectory:
-    """Analytic truth for N=4 drones in a diamond of half-size d (drone 0 = anchor).
-
-    kind: 'circle' (radius r, vertical +-dz wobble), 'figure8' (lemniscate 2r x r, same wobble) or 'helix'
-    (the circle climbing at `climb` m/s). One lap takes `period` s; the formation yaw follows the travel direction.
-    """
+    """Analytic truth for the 4-drone diamond on a circle, figure-8 or helix; yaw follows travel."""
 
     OFFSETS = np.array([[1.0, 0, 0], [0, -1.0, 0], [-1.0, 0, 0], [0, 1.0, 0]])
     KINDS = ("circle", "figure8", "helix")
@@ -93,9 +84,7 @@ class DiamondTrajectory:
 @dataclass
 class SimConfig:
     filter: str = "inekf"              # 'inekf' | 'ekf'
-    # 'distributed' (per-drone filters + comms), 'centralized' (one joint filter, exact cross-correlations,
-    # no comms: the consistency baseline), 'anchor_only' (drone 0 with IMU + GPS alone; followers not run) or
-    # 'isolated' (non-cooperative baseline: every filter runs, but no relative measurements and no messages)
+    # 'distributed' | 'centralized' (joint filter) | 'anchor_only' | 'isolated' (no relative data, no comms)
     architecture: str = "distributed"
     strategy: str = "replay"           # 'ignore' | 'discard' | 'replay' | 'transport'
     fusion: str = "split_ci"           # 'split_ci' | 'ci' | 'naive'
@@ -104,8 +93,7 @@ class SimConfig:
     ci_criterion: str = "det"          # CI weight: 'det' (coordinate-invariant) or 'trace' (ablation)
     T: float = 30.0
     dt: float = 1 / 240
-    # sensors
-    # defaults are commercial off-the-shelf sensors (typical datasheet values):
+    # sensors: COTS datasheet defaults
     gyro_nd: float = 2.44e-4           # rad/s/sqrt(Hz): Bosch BMI088 gyroscope, 0.014 deg/s/sqrt(Hz)
     accel_nd: float = 1.72e-3          # m/s^2/sqrt(Hz): Bosch BMI088 accelerometer, 175 ug/sqrt(Hz)
     gps_rate: float = 10.0
@@ -113,17 +101,14 @@ class SimConfig:
     gps_gm_std: float = 0.0            # m, slowly drifting (Gauss-Markov) GNSS error; ~1.5-3 m for a standalone F9P
     gps_gm_tau: float = 60.0           # s, its correlation time
     gps_delay: float = 0.0             # latency of the anchor fix (GPS or pose)
-    # anchor absolute sensor: 'gps' (position only) or 'pose' (motion capture such as Vicon: position + attitude,
-    # so the anchor's heading is observed directly, also at hover)
+    # anchor sensor: 'gps' (position) or 'pose' (motion capture: position + attitude)
     anchor_sensor: str = "gps"
     pose_rate: float = 100.0
     pose_pos_std: float = 0.002        # m
     pose_att_deg: float = 0.5          # deg, isotropic world-frame attitude noise
     rel_rate: float = 20.0
     range_std: float = 0.10            # m: UWB two-way ranging, Qorvo DW3000 (+-10 cm)
-    # rad (0.57 deg): OpenMV Cam H7 detecting the neighbour at QVGA (320 x 240, 2.8 mm f/2.0 lens, HFOV 68.8 deg,
-    # f_x = 233.7 px, so 1 px = 4.3 mrad = 0.25 deg); 0.01 rad ~ 2.3 px: detection centroid error plus residual
-    # calibration error (sub-pixel after intrinsic calibration); 60-150 fps covers the 20 Hz measurement rate
+    # rad (0.57 deg, ~2.3 px): OpenMV Cam H7 at QVGA
     bearing_std: float = 0.01
     rel_outlier_prob: float = 0.0      # fraction of relative measurements corrupted by an outlier
     rel_outlier_m: float = 2.0         # outlier size: a random offset of this norm added to z, m
@@ -190,8 +175,7 @@ def _initial_estimate(cfg, X_true, rng, is_anchor):
     P0 = np.diag([s_att**2 + floor, s_att**2 + floor, yaw_var + floor]
                  + [s_vel**2 + floor] * 3 + [s_pos**2 + floor] * 3)
     if cfg.filter == "inekf":
-        # the errors above are drawn in DEKF coordinates (body attitude, world vel/pos); express the same
-        # uncertainty in right-invariant coordinates: phi = R dth, nu = dv + [v]x R dth, rho = dp + [p]x R dth
+        # map the DEKF-coordinate initial errors to right-invariant coordinates
         R_h, v_h, p_h = lie.unpack(X_hat)
         J = np.eye(9)
         J[0:3, 0:3] = R_h
@@ -202,11 +186,7 @@ def _initial_estimate(cfg, X_true, rng, is_anchor):
 
 
 class Swarm:
-    """Sensors, comms and the four drones' filters for one run: everything between the truth and the estimates.
-
-    simulate() drives it with recorded or analytic truth; closed_loop_experiment.py drives it with live PyBullet
-    states and feeds the estimates back to the controllers. Call step(t, truth) once per IMU tick (k >= 1).
-    """
+    """Sensors, comms and filters for one run; call step(t, truth) once per IMU tick."""
 
     def __init__(self, cfg: SimConfig, truth0):
         N = 4
@@ -235,8 +215,7 @@ class Swarm:
         init_rng = np.random.default_rng(int(seeds[4]))
         self.outlier_rng = np.random.default_rng(int(seeds[5]))
 
-        # 'isolated': every drone runs its own filter on its IMU, but no relative measurements are fused and no
-        # messages are sent (non-cooperative baseline: drone 0 still has GPS, the followers dead-reckon)
+        # 'isolated': own filters only, no relative measurements or messages (followers dead-reckon)
         if cfg.architecture not in ("distributed", "centralized", "anchor_only", "isolated"):
             raise ValueError(f"unknown architecture {cfg.architecture!r}")
         if cfg.architecture == "centralized" and cfg.gps_delay > 0:
@@ -327,8 +306,7 @@ class Swarm:
         return [list(col) for col in zip(*rows)]
 
     def rel_errors(self, truth):
-        """Per drone: || (p_hat_i - p_hat_0) - (p_i - p_0) ||, the error in the formation geometry, which GPS
-        error common to the whole swarm does not affect; NaN if the drone or the anchor is not estimated."""
+        """Per drone: formation-geometry error relative to the anchor; NaN if not estimated."""
         f0 = self.filters[0]
         if f0 is None:
             return [np.nan] * len(self.filters)
@@ -338,10 +316,7 @@ class Swarm:
 
 
 def simulate(cfg: SimConfig, truth_at=None, record=False) -> SimResult:
-    """Run sensors, comms and filters for cfg.T seconds; truth_at(k) -> [(R, v, p)] * 4 at t = k * dt.
-
-    Without truth_at the analytic DiamondTrajectory is used; pybullet_experiment.py passes recorded PyBullet states.
-    """
+    """Run sensors, comms and filters for cfg.T s on analytic or recorded truth (truth_at)."""
     N = 4
     if truth_at is None:
         traj = DiamondTrajectory(radius=cfg.traj_radius, period=cfg.traj_period, hover=cfg.hover,

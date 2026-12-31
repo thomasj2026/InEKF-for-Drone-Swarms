@@ -1,12 +1,4 @@
-"""Tests for buffer.py: bookkeeping, and S3 replay / S4 transport on PyBullet data.
-
-The two key properties checked with a real right-invariant filter:
-  * S3: inserting a delayed GPS fix with `insert_and_replay` gives exactly the
-    same state as fusing that fix on time.
-  * S4: with zero process noise and no intermediate updates, `apply_correction`
-    with invariant transport (Exp(Phi delta), P - Phi dP Phi^T) equals S3 replay,
-    because the right-invariant error propagates exactly as e+ = Phi e.
-"""
+# buffer.py tests: S3 replay equals on-time fusion; S4 transport equals replay without other updates.
 
 import numpy as np
 import pytest
@@ -136,10 +128,7 @@ def sim(flight):
 
 def run_filter(sim, gps_ticks, arrival, strategy="S3", n_steps=150, horizon=1.0,
                with_noise=True):
-    """Run one drone; GPS fix sampled at tick k is fused at tick arrival[k].
-
-    strategy: 'S3' (insert_and_replay) or 'S4' (apply_correction, invariant transport).
-    """
+    """Run one drone; the GPS fix from tick k is fused at tick arrival[k] with 'S3' or 'S4'."""
     flight, imus, gps, X, P, psd = sim
     prop, upd = make_fns(psd if with_noise else None)
     buf = HistoryBuffer(flight.dt, horizon)

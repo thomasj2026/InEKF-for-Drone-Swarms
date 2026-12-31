@@ -1,12 +1,4 @@
-"""
-Per-drone history buffer for delayed fusion (S3 replay and S4 transport).
-
-Stores one entry per IMU tick over a fixed horizon (IMU sample, prior/posterior
-state, applied updates, optional transition F) plus the drone's own relative
-measurements, so a delayed neighbour estimate stamped t_s can be fused against
-the state and z_ij at t_s. The buffer is passive: the filter supplies the math
-through callables, so the same buffer serves both the DInEKF and the DEKF.
-"""
+# Per-drone history buffer for delayed fusion (S3 replay, S4 transport); shared by both filters.
 
 from collections import deque
 from dataclasses import dataclass, field
@@ -158,11 +150,7 @@ class HistoryBuffer:
                 for ev in e.events]
 
     def cumulative_transitions(self, k_from):
-        """{tick: F_k ... F_{k_from+1}} for every stored entry after k_from (DEKF S4).
-
-        Computed when a correction is created: a lazily applied correction may run after
-        the entry at k_from has left the horizon, when the stored F are no longer available.
-        """
+        """Cumulative F products from k_from to every later entry, captured now for a lazy DEKF S4 correction."""
         out, M = {}, None
         for k in range(k_from + 1, len(self._entries)):
             e = self._entries[k]

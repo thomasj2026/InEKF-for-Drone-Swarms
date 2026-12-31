@@ -1,7 +1,4 @@
-"""Tests for estimators/ (DInEKF, DEKF) using the synthetic harness.
-
-Run: `pytest unit_tests/test_filters.py` (about a minute).
-"""
+# DInEKF / DEKF tests on the synthetic harness (about a minute).
 
 import numpy as np
 import pytest
@@ -90,8 +87,7 @@ def test_zero_delay_strategies_identical():
 
 
 def test_convergence_and_ci_consistency():
-    """Followers converge from 0.3 m / 5 deg errors; CI stays consistent; naive fusion
-    on the cycle graph becomes overconfident (double counting)."""
+    """Followers converge; CI stays consistent; naive fusion becomes overconfident."""
     ci = simulate(SimConfig(T=12, fusion="ci", seed=3))
     naive = simulate(SimConfig(T=12, fusion="naive", seed=3))
     last = ci.t > 6
@@ -114,8 +110,7 @@ def test_delay_strategies():
 
 
 def test_large_initial_yaw_error_inekf():
-    """InEKF followers recover from a 170 deg initial yaw error to the same steady-state
-    attitude accuracy as an unperturbed run (geometry-limited at ~4-5 deg here)."""
+    """InEKF followers recover from a 170 deg initial yaw error."""
     base = simulate(SimConfig(filter="inekf", T=25, seed=0))
     r = simulate(SimConfig(filter="inekf", init_yaw_deg=170, T=25, seed=0))
     late = r.t > 20
@@ -124,8 +119,7 @@ def test_large_initial_yaw_error_inekf():
 
 
 def test_dekf_transport_with_delay_near_horizon():
-    """Regression: DEKF S4 transport must not read F_k after t_s left the buffer (delay ~ horizon),
-    and lazy correction must equal correcting every stored entry immediately."""
+    """Regression: DEKF S4 must not read F_k after t_s left the buffer."""
     import synthetic_experiment as synthetic
 
     class EagerDEKF(DEKF):
@@ -148,8 +142,7 @@ def test_dekf_transport_with_delay_near_horizon():
 
 
 def test_inekf_independent_of_world_origin():
-    """Translating the whole flight must not change the DInEKF's errors (det-based CI weight);
-    the old trace-based weight made them depend on the origin (the S1 anomaly)."""
+    """Translating the whole flight must not change the DInEKF's errors."""
     from synthetic_experiment import DiamondTrajectory
 
     def run(offset, criterion):
@@ -327,8 +320,7 @@ def test_gating_removes_relative_outliers():
 
 
 def test_transport_replays_out_of_sequence_messages():
-    """Regression: with jitter > broadcast period messages arrive out of order; S4 must replay those
-    (transporting them would subtract a covariance reduction twice and break positive definiteness)."""
+    """Regression: out-of-order messages must be replayed, not transported."""
     import synthetic_experiment as se
 
     seen = []
@@ -402,10 +394,7 @@ def test_pose_anchor_observes_heading_at_hover():
 
 
 def test_position_covariance_is_world_frame():
-    """Fig. 5 ellipses use H P H^T with H = the filter's own GPS Jacobian. Check that this is the covariance of the
-    world-frame position: sample errors e ~ N(0, P), map them to true states with the filter's own retraction, and
-    compare the spread of the resulting world positions. The pose is far from the origin and rotated, so a
-    body-frame or attitude-blind covariance would fail."""
+    """H P H^T with the filter's GPS Jacobian is the world-frame position covariance."""
     rng = np.random.default_rng(3)
     R0 = Rotation.from_euler("zyx", [70, 20, -15], degrees=True).as_matrix()
     X0 = lie.make(R0, np.array([0.5, -0.2, 0.1]), np.array([3.0, -2.0, 1.5]))
@@ -439,9 +428,7 @@ def test_every_topology_tracks_with_delay(topology):
 
 
 def test_isolated_architecture_is_non_cooperative():
-    """'isolated': every drone runs its filter but nothing is shared. Drone 0 keeps GPS, the followers dead-reckon:
-    no messages are sent, and their error and predicted position uncertainty grow far beyond the cooperative
-    run's on the same seed."""
+    """'isolated': nothing is shared, so the followers' error and uncertainty grow."""
     iso = simulate(SimConfig(architecture="isolated", T=6, seed=5), record=True)
     coop = simulate(SimConfig(architecture="distributed", T=6, seed=5), record=True)
     assert iso.net_stats.sent == 0 and coop.net_stats.sent > 0
@@ -454,8 +441,7 @@ def test_isolated_architecture_is_non_cooperative():
 
 # -- COTS sensor defaults, correlated GNSS error, formation-relative error -----------
 def test_gps_gauss_markov_error():
-    """gm_std = 0 leaves the white draws unchanged; with gm_std > 0 the error is slowly varying, with the
-    requested steady-state std and a lag correlation of about exp(-dt / tau)."""
+    """Gauss-Markov GPS error: white draws unchanged at gm_std = 0, correct std and correlation otherwise."""
     from sensors import GPS
     p = np.zeros(3)
     rng = np.random.default_rng(4)                       # the draws the white-only model has always used

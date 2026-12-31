@@ -1,13 +1,4 @@
-"""Parallel Monte Carlo runner: synthetic or PyBullet ground truth -> sensors -> comms -> filters -> results/*.npz.
-
-With `--truth pybullet` the diamond formation is flown in gym-pybullet-drones by DSLPIDControl on ground truth;
-since the controller never sees the estimates, each trajectory is recorded once and replayed for every
-filter/strategy/seed (identical truth for all comparisons). Seeds give matched noise and comms realizations.
-
-    python DInEKF/experiments/pybullet_experiment.py --sweep stress --seeds 20                  # synthetic truth
-    python DInEKF/experiments/pybullet_experiment.py --sweep delay --truth pybullet --seeds 30
-    python DInEKF/experiments/pybullet_experiment.py --sweep smoke --set T=5 gps_std=0.2       # override any SimConfig field
-"""
+# Parallel Monte Carlo runner: synthetic or PyBullet truth -> sensors -> comms -> filters -> .npz.
 
 import os
 
@@ -131,17 +122,14 @@ PROJECT_SWEEPS = {
                             delay=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5],
                             init_yaw_deg=[0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 170.0]),
 }
-# heavy-tailed (log-normal) latency with a 200 ms mean on the figure-8, against the uniform-jitter extreme; the
-# history horizon stays at its 0.8 s default, so the tail can outlive the buffer (those messages are lost)
+# heavy-tailed (lognormal) latency, 200 ms mean; the tail can outlive the 0.8 s buffer
 PROJECT_SWEEPS["project_latency"] = (
     grid(trajectory=["figure8"], filter=FILTERS, strategy=["ignore", "replay", "transport"], delay=[0.2],
          latency=["lognormal"], latency_sigma=[0.0, 0.5, 0.75, 1.0])
     + grid(trajectory=["figure8"], filter=FILTERS, strategy=["ignore", "replay", "transport"], delay=[0.2],
            jitter=[0.4]))
 
-# communication / sensing topology on the 4-drone diamond (figure-8): chain, ring, star, complete graph. Delay 0
-# (strategies coincide: Replay only), 200 and 500 ms, plus 200 ms with +-200 ms jitter (out-of-order fallback rate
-# against node degree) and the centralized filter on each graph (exact cross-correlations, same measurements)
+# topologies (chain, ring, star, complete) at 0 / 200 / 500 ms, with jitter, and centralized
 _TOPO = ["chain", "ring", "star", "complete"]
 PROJECT_SWEEPS["project_topology"] = (
     grid(trajectory=["figure8"], topology=_TOPO, filter=FILTERS, strategy=["replay"], delay=[0.0])
@@ -151,21 +139,16 @@ PROJECT_SWEEPS["project_topology"] = (
            jitter=[0.4])
     + grid(trajectory=["figure8"], topology=_TOPO, filter=FILTERS, architecture=["centralized"]))
 
-# -- sensor-quality sweeps at 200 ms on the figure-8: every sensor on the same grid, SENSOR_SCALES x its COTS default,
-# so they can share one axis (equal multiples), plus realistic extremes outside that grid for each sensor's own plot.
-# The IMU counterpart is project_noise_figure8 / project_noise_yaw150 (NOISE_SCALES includes the same grid).
+# sensor-quality sweeps at 200 ms on the figure-8: SENSOR_SCALES x each COTS default, plus extremes
 SENSOR_SCALES = [0.5, 1.0, 2.0, 4.0, 8.0]
 _SENSE = dict(trajectory=["figure8"], filter=FILTERS, strategy=["replay", "transport"], delay=[0.2])
-# anchor GNSS (u-blox ZED-F9P RTK, 2 cm): grid 1-16 cm; extremes 1 m and 3 m white, then a standalone receiver
-# (no RTK, 1.5-3 m) as slowly drifting Gauss-Markov error (60 s) plus 0.3 m white noise
+# GNSS: RTK 1-16 cm, 1 m and 3 m white, then standalone (0.3 m white + Gauss-Markov drift)
 PROJECT_SWEEPS["project_gps"] = (
     grid(**_SENSE, gps_std=[SimConfig.gps_std * k for k in SENSOR_SCALES] + [1.0, 3.0])
     + grid(**_SENSE, gps_std=[0.3], gps_gm_std=[0.5, 1.0, 2.0, 3.0]))
-# UWB range (Qorvo DW3000, 10 cm): grid 5-80 cm (above ~50 cm, worse than non-line-of-sight UWB: stress test only,
-# neighbours are ~0.71 m apart); extreme 2 cm (good line of sight)
+# UWB range 2-80 cm (above ~50 cm a stress test: neighbours are 0.71 m apart)
 PROJECT_SWEEPS["project_range"] = grid(**_SENSE, range_std=[0.02] + [SimConfig.range_std * k for k in SENSOR_SCALES])
-# camera bearing (OpenMV H7 at QVGA, 0.01 rad = 0.57 deg ~ 2.3 px): grid 0.29-4.6 deg; extremes 0.1 deg (sub-pixel)
-# and 10 deg (no camera: UWB angle-of-arrival class)
+# camera bearing 0.29-4.6 deg grid, plus 0.1 deg and 10 deg extremes
 PROJECT_SWEEPS["project_bearing"] = grid(**_SENSE, bearing_std=sorted(
     [SimConfig.bearing_std * k for k in SENSOR_SCALES] + [float(np.deg2rad(0.1)), float(np.deg2rad(10.0))]))
 for _n in ("gps", "range", "bearing"):
@@ -196,16 +179,10 @@ SWEEPS = {
     # E4: delay sweep x S1-S4 x filter
     "delay": grid(filter=FILTERS, strategy=["ignore", "discard", "replay", "transport"],
                   delay=[0.0, 0.05, 0.1, 0.2, 0.5]),
-    # conditions where the S4-S3 gap should separate the filters: long delays, large initial
-    # attitude errors, fast manoeuvres
+    # stress: long delays, large initial attitude errors, fast manoeuvres
     "stress": grid(filter=FILTERS, strategy=["ignore", "replay", "transport"], delay=[0.2, 0.5],
                    init_yaw_deg=[0.0, 90.0, 170.0], traj_period=[8.0, 4.0]),
-    # yaw consistency: in hover the swarm's common yaw (rotation about the anchor) is unobservable, so a
-    # consistent filter's yaw sigma must not shrink; the moving circle is the observable control case.
-    # anchor_att_deg = 5 gives the common yaw a real prior uncertainty (the 0.5 deg default hides it).
-    # 'centralized' isolates the error definition (exact cross-correlations, no CI inflation),
-    # 'anchor_only' is the single-agent GPS + IMU case, 'distributed' is the deployed CI filter
-    # distributed runs compare CI with split CI; fusion is unused by the other two architectures
+    # yaw consistency in hover (common yaw unobservable) vs circle, across architectures and CI variants
     "hover": grid(filter=FILTERS, architecture=["centralized", "anchor_only"], fusion=["ci"],
                   hover=[True, False], T=[120.0], anchor_att_deg=[5.0])
     + grid(filter=FILTERS, architecture=["distributed"], fusion=["ci", "split_ci"],
@@ -244,11 +221,7 @@ def make_env(traj, dt, physics="PYB", pyb_freq=480, gui=False):
 
 def record_pybullet(T, dt, traj_period, traj_radius, hover, warmup=3.0, pyb_freq=480,
                     physics="PYB", gui=False, kind="circle", climb=0.05):
-    """Fly the diamond with DSLPIDControl on ground truth; return truth after `warmup` s.
-
-    Returns dict with R (K+1, N, 3, 3), v and p (K+1, N, 3), and the reference-tracking error (K+1, N).
-    The warm-up lets take-off transients settle before the filters start (README: filters start after take-off).
-    """
+    """Fly the diamond with DSLPIDControl on ground truth; return truth (R, v, p, tracking error) after warmup."""
     traj = DiamondTrajectory(radius=traj_radius, period=traj_period, hover=hover, kind=kind, climb=climb)
     env, ctrls = make_env(traj, dt, physics, pyb_freq, gui)
     try:
@@ -342,8 +315,7 @@ def run_sweep(configs, seeds, truth="synthetic", workers=None, physics="PYB", lo
 
 
 def run_jobs(jobs, run_fn, C, S, series, scalar_keys, workers=None, log=print):
-    """Run run_fn(job) -> (c, s, out | None, error | None) over a process pool and stack the outputs into
-    (C, S, K, N) time series and (C, S) scalars, NaN where a run failed."""
+    """Run jobs over a process pool; stack outputs into (C, S, K, N) series and (C, S) scalars."""
     res, errors = {}, {}
     workers = workers or os.cpu_count()
     t_start = time.time()
@@ -423,12 +395,7 @@ def velocity_rmse(result, t_from, diverged):
 
 
 def anees(result, c, key="nees", dof=9, alpha=0.05, exclude=None):
-    """Average NEES over Monte Carlo runs for config c, with its two-sided chi-square confidence band.
-
-    Returns (anees (K, N), lo, hi): for M runs, M * ANEES ~ chi2(M * dof) when the filter is consistent, so
-    the band is chi2.ppf([alpha/2, 1 - alpha/2], M * dof) / M. Above `hi` the filter is overconfident, below
-    `lo` conservative (expected with CI). Runs flagged in `exclude` (e.g. diverged) and failed runs are left out.
-    """
+    """Monte Carlo ANEES for config c with its two-sided chi-square band: (anees, lo, hi)."""
     from scipy.stats import chi2
     x = result[key][c].astype(float)                               # (S, K, N)
     keep = ~result["failed"][c] if exclude is None else ~(result["failed"][c] | exclude)
@@ -443,8 +410,7 @@ def anees(result, c, key="nees", dof=9, alpha=0.05, exclude=None):
 
 
 def anees_summary(result, t_from, diverged, key="nees", dof=9):
-    """Per config: follower ANEES averaged over t > t_from, and the fraction of (time, follower) samples
-    whose ANEES lies inside the 95% band. Returns arrays (C,), (C,), plus the band per config."""
+    """Per config: follower ANEES over t > t_from and the share of samples inside the 95% band."""
     late = result["t"] > t_from
     C = result[key].shape[0]
     mean, inside, lo, hi = (np.full(C, np.nan) for _ in range(4))
@@ -458,16 +424,7 @@ def anees_summary(result, t_from, diverged, key="nees", dof=9):
 
 
 def convergence_time(result, c, key="att_err", factor=2.0, floor=0.0, diverged=None, smooth_s=2.0):
-    """Per (seed, follower) settling time: when the error enters, and then stays within, `factor` x its
-    steady-state level.
-
-    The error is first passed through a centred moving median of `smooth_s` seconds, which removes brief
-    spikes (shorter than about smooth_s / 2) that a converged filter still shows, without shifting when the
-    error actually settles. The steady-state level is the per-drone median, over the non-diverged seeds of
-    config c, of each run's smoothed error in the last third of the run, so a run that settles at a worse
-    level counts as not converged. Runs that never settle, or that diverged, give NaN.
-    Returns (S, N-1) seconds since the filters started.
-    """
+    """Per (seed, follower) settling time of the moving-median error to `factor` x steady state; NaN if never."""
     from scipy.ndimage import median_filter
     t = result["t"]
     e = result[key][c][:, :, 1:].astype(float)                     # (S, K, F)
@@ -555,7 +512,7 @@ def _parse_set(items, cls=SimConfig):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description="Parallel Monte Carlo runner (synthetic or PyBullet truth).", formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sweep", choices=sorted(SWEEPS), default="smoke")
     ap.add_argument("--truth", choices=["synthetic", "pybullet"], default="synthetic")
     ap.add_argument("--seeds", type=int, default=4, help="Monte Carlo seeds per configuration")

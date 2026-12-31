@@ -3,3 +3,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 results/
+
+# local technical report
+/report.md

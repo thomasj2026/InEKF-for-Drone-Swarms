@@ -1,201 +1,90 @@
 # Delay-Compensated Distributed Invariant Kalman Filtering for Multi-Quadrotor Cooperative Localization
 
-<!-- TODO: replace badges/links once available -->
-[![Paper](https://img.shields.io/badge/paper-TODO-b31b1b.svg)](#citation)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)
+**Author:** Thomas Istvan · [MIT License](LICENSE)
 
-Official implementation of **"Delay-Compensated Distributed Invariant Kalman Filtering for Multi-Quadrotor Cooperative Localization"**, submitted to *TODO: Conference Year*.
+## Scope
 
-**Authors:** Thomas Istvan, TODO
+A swarm of four quadrotors in which only one drone (the anchor) has GPS. The other drones localize through
+range–bearing measurements of their neighbours, fused with the neighbours' estimates, which arrive over a delayed,
+lossy link. The question: **can the log-linear error dynamics of an invariant filter make delayed-measurement
+handling cheap without losing accuracy or consistency?**
 
-> **Status:** under active development. The Lie-group core, sensor models,
-> communication channel, history buffer, and both distributed filters (DInEKF
-> and DEKF) are complete and tested. The PyBullet experiment driver
-> (`simulation.py`) is in progress.
+## What was done
 
----
+- **Filters:** a distributed right-invariant EKF on SE₂(3) (**DInEKF**), and an error-state EKF (**DEKF**) that shares
+  all of its code except the error definition.
+- **Fusion:** neighbour estimates are fused with split covariance intersection, and outliers are down-weighted with
+  χ² gating.
+- **Four delay strategies:** S1 Ignore, S2 Discard, S3 Replay (roll back and re-propagate) and S4 Transport (carry
+  the correction forward with one matrix). For the DInEKF that matrix is closed-form and does not depend on the
+  estimate, so S4 is exact.
+- **Baselines:** a centralized joint filter and a non-cooperative one (each drone on its own IMU).
+- **Simulation:** gym-pybullet-drones (Crazyflie CF2X), with sensor noise from off-the-shelf datasheets: BMI088 IMU,
+  ZED-F9P RTK GPS, DW3000 UWB range and camera bearing.
+- **Experiments:** Monte Carlo sweeps over delay, jitter, packet loss, initial heading error, sensor quality,
+  communication topology and trajectory, plus closed-loop formation flight.
 
-## Overview
+## Results
 
-Each drone in a four-quadrotor swarm estimates its attitude, velocity and
-position on the extended pose group SE<sub>2</sub>(3) with a **distributed
-right-invariant EKF (DInEKF)**. Only one drone (the *anchor*) has GPS. The
-others localize through **body-frame relative measurements** of their
-neighbours, fused with **neighbour estimates sent over a delayed, lossy
-communication channel**.
+Figure-8 trajectory, follower position RMSE, 30 runs per point:
 
-We compare the DInEKF with a **distributed error-state EKF (DEKF)** that shares
-the same code and differs only in the error definition, under four
-delayed-fusion strategies:
+| Delay | Ignore | Replay (S3) | Transport (S4) |
+|---|---|---|---|
+| 0 ms   | 2.6 cm | 2.6 cm | 2.6 cm |
+| 100 ms | 11 cm  | 2.7 cm | 2.7 cm |
+| 300 ms | 44 cm  | 3.0 cm | 3.1 cm |
+| 500 ms | 134 cm | 3.3 cm | 3.5 cm |
 
-| Strategy | What it does |
-|---|---|
-| **S1 Ignore** | Fuse the delayed estimate as if it were current |
-| **S2 Discard** | Drop messages older than a threshold; otherwise S1 |
-| **S3 Replay** | Roll back to the send time, fuse, then re-propagate and re-apply later updates |
-| **S4 Transport** | Compute the correction at the send time and carry it forward in closed form, with no replay |
+- **Transport is exact for the DInEKF.** With no other update inside the delay window, it reproduces Replay to
+  10⁻¹⁴ m. For the DEKF the gap reaches up to 7 mm.
+- **Transport costs a constant amount per delayed message.** It takes 0.7–0.9 ms per message; Replay grows from
+  1.4 to 5.6 ms between 50 and 500 ms of delay.
+- **The DInEKF converges from large heading errors.** With a 150–170° initial yaw error it diverged in 0 of 720 runs;
+  the DEKF diverged in 309. Near the truth the two filters behave the same.
+- **Distribution costs a little accuracy.** The centralized filter reaches 1.3 cm against 2.6 cm for the distributed
+  ones. Without cooperation the followers drift by hundreds of metres.
+- **Closed loop:** at 200 ms delay, the formation error is 4.6 cm with Transport and 20 cm with Ignore. The
+  truth-controlled baseline is 3.0 cm.
 
-Key properties of the formulation:
-
-- **Estimate-independent error dynamics.** With zero-bias IMU propagation, the
-  right-invariant error evolves *exactly* as `e⁺ = Φ(dt) e`, where `Φ` depends
-  only on `dt` and gravity. This is what makes S4 cheap for the DInEKF.
-- **Right-invariant relative observations.** The relative-measurement
-  Jacobian depends only on the neighbour's position estimate, not on the
-  observer's own attitude estimate.
-- **Consistent fusion.** Neighbour estimates are fused with covariance
-  intersection (CI), since cross-correlations between drones are unknown.
-- **Realistic sensing.** The IMU uses PSD-specified white noise. GPS fixes
-  arrive with a delay and can drop out. Relative measurements combine UWB-like
-  range noise with camera-like bearing noise.
-
-The simulation is built on [gym-pybullet-drones](https://github.com/learnsyslab/gym-pybullet-drones).
-
-<!-- TODO: add a figure, e.g. docs/overview.png (swarm topology + estimation pipeline) -->
-
-## Repository Structure
-
-```
-.
-├── DInEKF/
-│   ├── lie.py             # SO(3)/SE_2(3) maps, Jacobians, adjoint; right-invariant
-│   │                      # propagation, process noise, measurement models
-│   ├── sensors.py         # IMU, GPS (delay/dropout), range-bearing sensor
-│   ├── comms.py           # delayed/lossy neighbour-estimate network (jitter, drops, FIFO)
-│   ├── buffer.py          # per-drone history for delayed fusion (S3 replay, S4 transport)
-│   ├── estimators/
-│   │   ├── base.py        # shared filter logic: GPS, CI fusion, S1–S4, NEES
-│   │   ├── inekf.py       # DInEKF (right-invariant error, closed-form Φ)
-│   │   └── ekf.py         # DEKF baseline (error-state EKF, stored-F transport)
-│   ├── synthetic.py       # analytic diamond-formation harness (no PyBullet)
-│   └── simulation.py      # (WIP) PyBullet experiment driver
-├── unit_tests/            # math, sensor, comms, buffer and filter tests
-├── gym-pybullet-drones/   # simulator (git submodule)
-└── LICENSE
-```
-
-### Conventions
-
-| Quantity | Convention |
-|---|---|
-| State | `X = [[R, v, p], [0, 1, 0], [0, 0, 1]] ∈ SE₂(3)`, with `v` and `p` in the world frame |
-| Tangent ordering | `ξ = [φ; ν; ρ]` (rotation, velocity, position) |
-| Error | right-invariant: `X = Exp(e) X̂`, correction `X̂⁺ = Exp(K z) X̂` |
-| Gravity | `g = [0, 0, -9.8]` m/s² (matches `BaseAviary.G`) |
-| Quaternions | PyBullet `(x, y, z, w)`, body-to-world |
-| Drones | 0-indexed; drone 0 is the GPS anchor; communication graph is the cycle `0–1–2–3–0` |
-
-## Requirements
-
-- Linux (tested on Ubuntu under WSL2), Python 3.12
-- `numpy`, `scipy`, `pybullet`, `gymnasium`, and `gym-pybullet-drones` (installed below)
-- No GPU needed
-
-## Installation
+## Setup
 
 ```bash
 git clone --recurse-submodules https://github.com/thomasj2026/InEKF-for-Drone-Swarms.git
 cd InEKF-for-Drone-Swarms
-
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -e gym-pybullet-drones   # installs the simulator and its dependencies
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -e gym-pybullet-drones
 ```
 
-If you cloned without `--recurse-submodules`, run `git submodule update --init` first.
-
-## Quick Start
-
-Run both filters on the synthetic 4-drone diamond with a 200 ms communication
-delay, and compare the delay strategies (about 12 s):
-
-```python
-import sys; sys.path.insert(0, "DInEKF")
-import numpy as np
-from synthetic import SimConfig, simulate
-
-for flt in ("inekf", "ekf"):
-    for strat in ("ignore", "replay", "transport"):
-        r = simulate(SimConfig(filter=flt, strategy=strat, delay=0.2, T=10, seed=0))
-        late = r.t > 5
-        rmse = np.sqrt((r.pos_err[late, 1:] ** 2).mean())
-        print(f"{flt:5s} {strat:9s} follower position RMSE = {rmse:.3f} m")
-```
-
-`SimConfig` also sets noise levels, packet loss (`p_drop`), jitter, the fusion
-rule (`fusion="ci"` or `"naive"`) and the initial errors. `simulate` returns
-per-drone position and attitude errors and NEES over time.
-
-## Reproducing the Paper Results
-
-> **TODO:** experiment scripts are not yet released. This section will list
-> one command per table/figure, for example:
->
-> ```bash
-> python DInEKF/simulation.py --config configs/diamond_cycle.yaml --seeds 0-49
-> ```
-
-Planned experimental setup: a 4-drone diamond formation following a circular
-trajectory, drone 0 as the GPS anchor, and the cycle communication graph. The
-main experiment sweeps the communication delay τ ∈ {0, 50, 100, 200, 500} ms
-over S1–S4 for both filters, with 20–50 Monte Carlo seeds per configuration.
-Secondary experiments vary packet loss, IMU noise, initial attitude error and
-hop distance from the anchor.
-
-## Results
-
-> **TODO:** add the main results table and figures once experiments are final.
-
-| Method | Delay | Strategy | Pos. RMSE [m] | Att. RMSE [deg] | Avg. NEES | CPU / delayed msg |
-|---|---|---|---|---|---|---|
-| DInEKF | TODO | TODO | – | – | – | – |
-| DEKF | TODO | TODO | – | – | – | – |
-
-## Testing
+## Running
 
 ```bash
+# tests (125, about 1.5 min)
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest unit_tests -q
+
+# quick smoke run
+python DInEKF/experiments/pybullet_experiment.py --sweep smoke
+
+# delay sweep on PyBullet truth (other sweeps: --help)
+python DInEKF/experiments/pybullet_experiment.py --sweep project_delay --truth pybullet --seeds 30
+
+# Transport vs Replay from identical filter state
+python DInEKF/experiments/transport_equivalence.py --truth pybullet --seeds 3
+
+# closed-loop formation flight
+python DInEKF/experiments/closed_loop_experiment.py --sweep closed_reduced --seeds 10
 ```
 
-The 75 tests (about 25 s) cover:
-- the Lie-group identities, and the analytic Jacobians of both filters against
-  finite differences;
-- the sensor models on a recorded multi-drone PyBullet flight;
-- the communication channel's timing, drops and matched random realizations;
-- S3 replay and S4 transport, checked against on-time fusion with both a
-  linear Kalman filter and the SE₂(3) filter;
-- the full sensors → comms → filters loop, on synthetic and PyBullet ground
-  truth.
+Results are written to `results/` as `.npz` files and logs.
 
-`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` is only needed if other pytest plugins are
-installed system-wide (e.g. by ROS).
+## Code
 
-## Citation
+| Path | Contents |
+|---|---|
+| `DInEKF/lie.py` | SO(3) and SE₂(3) maps, Jacobians, Φ, measurement models |
+| `DInEKF/sensors.py`, `comms.py`, `buffer.py` | Sensor noise models, network channel, history buffer for S3 and S4 |
+| `DInEKF/estimators/` | DInEKF, DEKF, shared delay logic, centralized baseline |
+| `DInEKF/experiments/` | Monte Carlo, transport-equivalence and closed-loop runners |
+| `unit_tests/` | Tests for the math, sensors, comms, buffer, filters and experiments |
 
-If you use this code, please cite:
-
-```bibtex
-@inproceedings{TODO_key,
-  title     = {Delay-Compensated Distributed Invariant Kalman Filtering for Multi-Quadrotor Cooperative Localization},
-  author    = {Istvan, Thomas and TODO},
-  booktitle = {TODO: Conference},
-  year      = {TODO}
-}
-```
-
-## License
-
-Released under the [MIT License](LICENSE). The `gym-pybullet-drones` submodule
-is distributed under its own license.
-
-## Acknowledgments
-
-The simulation environment is
-[gym-pybullet-drones](https://github.com/learnsyslab/gym-pybullet-drones)
-(Panerati et al., IROS 2021). The InEKF formulation follows Barrau &
-Bonnabel, *"The Invariant Extended Kalman Filter as a Stable Observer"*
-(IEEE TAC, 2017). The delayed-update transport builds on Larsen et al.
-(CDC 1998), Alexander (SPIE 1991), and the stored-transition re-propagation of
-D-GVIO (Luo et al., 2026).
+Built on [gym-pybullet-drones](https://github.com/learnsyslab/gym-pybullet-drones) (Panerati et al., IROS 2021). The
+InEKF follows Barrau & Bonnabel, *The Invariant Extended Kalman Filter as a Stable Observer* (IEEE TAC, 2017).

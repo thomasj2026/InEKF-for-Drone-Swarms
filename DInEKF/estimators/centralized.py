@@ -1,11 +1,4 @@
-"""
-Centralized consistency baseline: one filter over all drones' states with a joint (9N x 9N) covariance,
-so every relative measurement is fused with its exact cross-correlations (no CI, no double counting).
-The per-drone geometry (transition, retraction, error, GPS and relative Jacobians) is borrowed from the
-DInEKF or DEKF instances passed in, so a centralized DInEKF and a centralized DEKF again differ only in the
-error definition. There is no communication: measurements are processed when they are taken, so delay
-strategies do not apply (use it with gps_delay = 0).
-"""
+# Centralized baseline: one joint 9N-state filter with exact cross-correlations and no comms.
 
 import numpy as np
 
@@ -14,11 +7,7 @@ from .base import DistributedFilter, _sym
 
 
 class CentralizedFilter:
-    """Joint filter over `drones` (DistributedFilter instances supplying geometry and initial X, P).
-
-    After `sync()` each drone object holds its own X and its 9x9 marginal of the joint P, so the per-drone
-    metrics (`nees`, `yaw_error_std`, `error`) work unchanged.
-    """
+    """Joint filter over `drones`; sync() writes each drone's X and marginal P back for metrics."""
 
     def __init__(self, drones):
         self.drones = list(drones)
